@@ -1,0 +1,509 @@
+"""Pantalla única para generar, entrenar y ejecutar el agente."""
+import threading
+import time
+import textwrap
+import pygame
+
+from agente import entrenar
+from cargador import seleccionar_y_configurar
+from laberinto import Laberinto
+
+# Paleta monocromática: el contraste comunica los estados, no el color.
+FONDO, LIBRE, PANEL = (9, 9, 9), (17, 17, 17), (13, 13, 13)
+TEXTO, SECUNDARIO, DESACTIVADO = (238, 238, 238), (145, 145, 145), (65, 65, 65)
+TRAZO, RASTRO, LODO = (218, 218, 218), (245, 111, 66), (29, 29, 29)
+OBSTACULO = (78, 78, 78)
+
+
+def escribir(superficie, fuentes, tipo, mensaje, color, centro=None, posicion=None):
+    imagen = fuentes[tipo].render(mensaje, True, color)
+    superficie.blit(imagen, imagen.get_rect(center=centro) if centro else posicion)
+
+
+class PantallaJuego:
+    INICIAL, ENTRENANDO, LISTO, EJECUTANDO, FINALIZADO = range(5)
+
+    def __init__(self, ventana, fuentes):
+        self.ventana, self.fuentes = ventana, fuentes
+        self.laberinto = Laberinto()
+        self.agente = None
+        self.fase = self.INICIAL
+        self.progreso = 0
+        self.version_entrenamiento = 0
+        self.lado, self.origen_x, self.origen_y = 54, 43, 43
+        self.mensaje = "Configura los valores y genera un laberinto."
+        self.rastro, self.avisos = [self.laberinto.posicion], []
+        self.movimientos, self.ultimo_movimiento = 0, time.monotonic()
+        self.parametros = {
+            "filas": self.laberinto.filas,
+            "columnas": self.laberinto.columnas,
+            "obstaculos": len(self.laberinto.obstaculos),
+            "lodo": len(self.laberinto.lodo),
+            "tesoros": len(self.laberinto.tesoros),
+            "inicio_fila": self.laberinto.inicio[0] + 1,
+            "inicio_columna": self.laberinto.inicio[1] + 1,
+            "fin_fila": self.laberinto.salida[0] + 1,
+            "fin_columna": self.laberinto.salida[1] + 1,
+        }
+        self.entradas = {nombre: str(valor)
+                         for nombre, valor in self.parametros.items()}
+        self.campo_activo = None
+        self.reemplazar_entrada = False
+        self.botones = {
+            "generar": (pygame.Rect(690, 430, 190, 36), "Generar"),
+            "cargar": (pygame.Rect(690, 474, 190, 36), "Cargar archivo"),
+        }
+        self.controles = {}
+        for indice, nombre in enumerate(self.parametros):
+            y = 78 + indice * 39
+            self.controles[nombre] = (
+                pygame.Rect(797, y, 25, 28),
+                pygame.Rect(825, y, 31, 28),
+                pygame.Rect(859, y, 25, 28))
+        self._actualizar_geometria()
+
+    def _habilitado(self, nombre):
+        fases_permitidas = {
+            "generar": (self.INICIAL, self.ENTRENANDO, self.LISTO,
+                        self.EJECUTANDO, self.FINALIZADO),
+            "cargar": (self.INICIAL, self.ENTRENANDO, self.LISTO,
+                        self.EJECUTANDO, self.FINALIZADO),
+            "entrenar": (self.INICIAL, self.FINALIZADO),
+            "ejecutar": (self.LISTO,),
+            "reiniciar": (self.FINALIZADO,),
+        }
+        return self.fase in fases_permitidas[nombre]
+
+    def procesar_evento(self, evento):
+        if evento.type == pygame.KEYDOWN and self.campo_activo:
+            self._procesar_tecla(evento)
+            return
+        if evento.type != pygame.MOUSEBUTTONDOWN or evento.button != 1:
+            return
+
+        acciones = {
+            "generar": self._generar,
+            "cargar": self._cargar,
+        }
+        for nombre, (rectangulo, _) in self.botones.items():
+            if rectangulo.collidepoint(evento.pos) and self._habilitado(nombre):
+                self._confirmar_campo()
+                acciones[nombre]()
+                return
+        for nombre, (menos, campo, mas) in self.controles.items():
+            if campo.collidepoint(evento.pos):
+                self._confirmar_campo()
+                self.campo_activo = nombre
+                self.reemplazar_entrada = True
+                return
+            if menos.collidepoint(evento.pos):
+                self._confirmar_campo()
+                self._ajustar_parametro(nombre, -1)
+                return
+            if mas.collidepoint(evento.pos):
+                self._confirmar_campo()
+                self._ajustar_parametro(nombre, 1)
+                return
+        self._confirmar_campo()
+
+    def _procesar_tecla(self, evento):
+        nombre = self.campo_activo
+        if evento.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+            self._confirmar_campo()
+            return
+        if evento.key == pygame.K_ESCAPE:
+            self.entradas[nombre] = str(self.parametros[nombre])
+            self.campo_activo = None
+            return
+        if evento.key == pygame.K_BACKSPACE:
+            if self.reemplazar_entrada:
+                self.entradas[nombre] = ""
+                self.reemplazar_entrada = False
+            else:
+                self.entradas[nombre] = self.entradas[nombre][:-1]
+            return
+        if (evento.unicode.isdigit()
+                and (self.reemplazar_entrada or len(self.entradas[nombre]) < 3)):
+            if self.reemplazar_entrada:
+                self.entradas[nombre] = evento.unicode
+                self.reemplazar_entrada = False
+            else:
+                self.entradas[nombre] += evento.unicode
+
+    def _confirmar_campo(self):
+        if self.campo_activo is None:
+            return
+        nombre = self.campo_activo
+        try:
+            valor = int(self.entradas[nombre])
+        except ValueError:
+            valor = self.parametros[nombre]
+        minimo, maximo = self._limites_parametro(nombre)
+        self.parametros[nombre] = max(minimo, min(maximo, valor))
+        self.entradas[nombre] = str(self.parametros[nombre])
+        self.campo_activo = None
+        self.reemplazar_entrada = False
+        if nombre in ("filas", "columnas"):
+            self._normalizar_parametros_dimensiones()
+        elif nombre.startswith("inicio_") or nombre.startswith("fin_"):
+            self._limitar_obstaculos()
+        self.mensaje = "Parámetros modificados; pulsa Generar."
+
+    def _generar(self):
+        self._confirmar_campo()
+        self.version_entrenamiento += 1
+        inicio = (self.parametros["inicio_fila"] - 1,
+                  self.parametros["inicio_columna"] - 1)
+        salida = (self.parametros["fin_fila"] - 1,
+                  self.parametros["fin_columna"] - 1)
+        try:
+            self.laberinto = Laberinto(
+                self.laberinto.tesoro_obligatorio,
+                filas=self.parametros["filas"],
+                columnas=self.parametros["columnas"],
+                inicio=inicio, salida=salida,
+                cantidad_obstaculos=self.parametros["obstaculos"],
+                cantidad_lodo=self.parametros["lodo"],
+                cantidad_tesoros=self.parametros["tesoros"])
+        except ValueError as error:
+            self.mensaje = str(error)
+            return
+        self._aceptar_nuevo_laberinto("Laberinto generado.")
+
+    def _cargar(self):
+        try:
+            resultado = seleccionar_y_configurar()
+            if resultado is None:
+                return
+            ruta, cuadricula, mapeo = resultado
+            laberinto = Laberinto.desde_cuadricula(
+                cuadricula, mapeo, self.laberinto.tesoro_obligatorio)
+        except (OSError, UnicodeError, ValueError, RuntimeError) as error:
+            self.mensaje = f"No se pudo cargar: {error}"
+            return
+        self.version_entrenamiento += 1
+        self.laberinto = laberinto
+        self._sincronizar_parametros()
+        self._aceptar_nuevo_laberinto(
+            f"Cargado: {ruta.rsplit('/', 1)[-1]}")
+
+    def _aceptar_nuevo_laberinto(self, mensaje):
+        self.agente, self.fase, self.progreso = None, self.INICIAL, 0
+        self.mensaje = mensaje
+        self._actualizar_geometria()
+        self._colocar_en_inicio()
+
+    def _sincronizar_parametros(self):
+        self.parametros.update({
+            "filas": self.laberinto.filas,
+            "columnas": self.laberinto.columnas,
+            "obstaculos": len(self.laberinto.obstaculos),
+            "lodo": len(self.laberinto.lodo),
+            "tesoros": len(self.laberinto.tesoros),
+            "inicio_fila": self.laberinto.inicio[0] + 1,
+            "inicio_columna": self.laberinto.inicio[1] + 1,
+            "fin_fila": self.laberinto.salida[0] + 1,
+            "fin_columna": self.laberinto.salida[1] + 1,
+        })
+        self.entradas = {nombre: str(valor)
+                         for nombre, valor in self.parametros.items()}
+        self.campo_activo = None
+
+    def _ajustar_parametro(self, nombre, cambio):
+        minimo, maximo = self._limites_parametro(nombre)
+        self.parametros[nombre] = max(
+            minimo, min(maximo, self.parametros[nombre] + cambio))
+        self.entradas[nombre] = str(self.parametros[nombre])
+        if nombre in ("filas", "columnas"):
+            self._normalizar_parametros_dimensiones()
+        elif nombre.startswith("inicio_") or nombre.startswith("fin_"):
+            self._limitar_obstaculos()
+        self.mensaje = "Parámetros modificados; pulsa Generar."
+
+    def _limites_parametro(self, nombre):
+        filas = self.parametros["filas"]
+        columnas = self.parametros["columnas"]
+        total = filas * columnas
+        distancia = (abs(self.parametros["inicio_fila"]
+                         - self.parametros["fin_fila"])
+                     + abs(self.parametros["inicio_columna"]
+                           - self.parametros["fin_columna"]))
+        maximo_por_camino = total - (distancia + 1)
+        limites = {
+            "filas": (2, 20), "columnas": (2, 20),
+            "obstaculos": (0, min(
+                maximo_por_camino,
+                total - 2 - self.parametros["lodo"]
+                - self.parametros["tesoros"])),
+            "lodo": (0, total - 2 - self.parametros["obstaculos"]
+                     - self.parametros["tesoros"]),
+            "tesoros": (0, min(
+                8, total - 2 - self.parametros["obstaculos"]
+                - self.parametros["lodo"])),
+            "inicio_fila": (1, filas), "inicio_columna": (1, columnas),
+            "fin_fila": (1, filas), "fin_columna": (1, columnas),
+        }
+        minimo, maximo = limites[nombre]
+        return minimo, max(minimo, maximo)
+
+    def _limitar_obstaculos(self):
+        _, maximo = self._limites_parametro("obstaculos")
+        self.parametros["obstaculos"] = min(
+            self.parametros["obstaculos"], maximo)
+        self.entradas["obstaculos"] = str(self.parametros["obstaculos"])
+
+    def _normalizar_parametros_dimensiones(self):
+        """Mantiene válidos los demás campos al cambiar filas o columnas."""
+        filas = self.parametros["filas"]
+        columnas = self.parametros["columnas"]
+        self.parametros["inicio_fila"] = min(
+            self.parametros["inicio_fila"], filas)
+        self.parametros["fin_fila"] = min(self.parametros["fin_fila"], filas)
+        self.parametros["inicio_columna"] = min(
+            self.parametros["inicio_columna"], columnas)
+        self.parametros["fin_columna"] = min(
+            self.parametros["fin_columna"], columnas)
+
+        inicio = (self.parametros["inicio_fila"],
+                  self.parametros["inicio_columna"])
+        fin = (self.parametros["fin_fila"], self.parametros["fin_columna"])
+        if inicio == fin:
+            nueva_salida = ((filas, columnas)
+                            if inicio != (filas, columnas) else (1, 1))
+            (self.parametros["fin_fila"],
+             self.parametros["fin_columna"]) = nueva_salida
+
+        total_util = filas * columnas - 2
+        self.parametros["tesoros"] = min(
+            self.parametros["tesoros"], 8, total_util)
+        self.parametros["lodo"] = min(
+            self.parametros["lodo"], total_util - self.parametros["tesoros"])
+        self._limitar_obstaculos()
+        for nombre in self.parametros:
+            self.entradas[nombre] = str(self.parametros[nombre])
+
+    def _actualizar_geometria(self):
+        disponible = 594
+        self.lado = max(20, min(54, disponible // max(
+            self.laberinto.filas, self.laberinto.columnas)))
+        ancho = self.laberinto.columnas * self.lado
+        alto = self.laberinto.filas * self.lado
+        self.origen_x = 43 + (disponible - ancho) // 2
+        self.origen_y = 43 + (disponible - alto) // 2
+
+    def _iniciar_entrenamiento(self):
+        self.version_entrenamiento += 1
+        version = self.version_entrenamiento
+        self.fase, self.progreso, self.agente = self.ENTRENANDO, 0, None
+        self._colocar_en_inicio()
+        copia = Laberinto(self.laberinto.tesoro_obligatorio,
+                          self.laberinto.distribucion,
+                          filas=self.laberinto.filas,
+                          columnas=self.laberinto.columnas,
+                          inicio=self.laberinto.inicio,
+                          salida=self.laberinto.salida)
+        threading.Thread(target=self._trabajo_entrenamiento,
+                         args=(copia, version), daemon=True).start()
+
+    def _trabajo_entrenamiento(self, copia, version):
+        # La copia evita mover el agente visible durante el entrenamiento.
+        def informar_progreso(valor):
+            if version == self.version_entrenamiento:
+                self.progreso = valor
+
+        agente = entrenar(copia, informar_progreso=informar_progreso)
+        if version == self.version_entrenamiento:
+            self.agente = agente
+            self.progreso, self.fase = 100, self.LISTO
+
+    def _ejecutar(self):
+        self._colocar_en_inicio()
+        self.fase = self.EJECUTANDO
+
+    def _reiniciar(self):
+        self._colocar_en_inicio()
+        self.fase = self.LISTO
+
+    def _colocar_en_inicio(self):
+        self.estado = self.laberinto.reiniciar()
+        self.rastro, self.avisos = [self.laberinto.posicion], []
+        self.movimientos, self.ultimo_movimiento = 0, time.monotonic()
+
+    def actualizar(self):
+        if (self.fase != self.EJECUTANDO
+                or time.monotonic() - self.ultimo_movimiento < .35):
+            return
+        self.ultimo_movimiento = time.monotonic()
+        puntuacion_anterior = self.laberinto.puntuacion
+        accion = self.agente.elegir_accion(self.estado, explorar=False)
+        self.estado, _, terminado = self.laberinto.mover(accion)
+        self.movimientos += 1
+        self.rastro.append(self.laberinto.posicion)
+        fila, columna = self.laberinto.posicion
+        cambio = self.laberinto.puntuacion - puntuacion_anterior
+        self.avisos.append([
+            f"{cambio:+d}", self.origen_x + columna*self.lado + self.lado//2,
+            self.origen_y + fila*self.lado, 255,
+            SECUNDARIO if cambio < 0 else TEXTO,
+        ])
+        if terminado or self.movimientos >= 500:
+            self.fase = self.FINALIZADO
+
+    def dibujar(self):
+        self.ventana.fill(FONDO)
+        self._dibujar_laberinto()
+        self._dibujar_panel()
+        self._dibujar_avisos()
+
+    def _dibujar_laberinto(self):
+        lado = self.lado
+        centro = lado // 2
+        for fila in range(self.laberinto.filas):
+            for columna in range(self.laberinto.columnas):
+                posicion = fila, columna
+                x, y = self.origen_x + columna*lado, self.origen_y + fila*lado
+                if posicion in self.laberinto.obstaculos:
+                    color = OBSTACULO
+                else:
+                    color = LODO if posicion in self.laberinto.lodo else LIBRE
+                pygame.draw.rect(self.ventana, color, (x+1, y+1, lado-2, lado-2))
+                pygame.draw.rect(self.ventana, (35, 35, 35), (x, y, lado, lado), 1)
+                if posicion in self.rastro[:-1]:
+                    marca = max(3, lado // 9)
+                    pygame.draw.rect(self.ventana, RASTRO,
+                                     (x+centro-marca//2, y+centro-marca//2,
+                                      marca, marca))
+                if posicion == self.laberinto.salida:
+                    margen = max(4, lado // 5)
+                    pygame.draw.rect(self.ventana, TRAZO,
+                                     (x+margen, y+margen, lado-2*margen,
+                                      lado-2*margen), 2)
+                elif (posicion in self.laberinto.tesoros
+                      and posicion not in self.laberinto.tesoros_recogidos):
+                    radio = max(5, lado // 3)
+                    rombo = ((x+centro, y+centro-radio),
+                             (x+centro+radio, y+centro),
+                             (x+centro, y+centro+radio),
+                             (x+centro-radio, y+centro))
+                    pygame.draw.polygon(self.ventana, TRAZO, rombo, 2)
+                    pygame.draw.circle(self.ventana, TRAZO,
+                                       (x+centro, y+centro), max(2, lado//18))
+                elif posicion in self.laberinto.lodo:
+                    for desplazamiento in range(max(5, lado//5), lado-4,
+                                                max(6, lado//4)):
+                        pygame.draw.line(self.ventana, SECUNDARIO,
+                                         (x+desplazamiento, y+lado-5),
+                                         (x+min(lado-4, desplazamiento+lado//5),
+                                          y+5), 1)
+                elif posicion in self.laberinto.obstaculos:
+                    margen = max(4, lado // 5)
+                    pygame.draw.line(self.ventana, TRAZO,
+                                     (x+margen, y+margen),
+                                     (x+lado-margen, y+lado-margen), 2)
+                    pygame.draw.line(self.ventana, TRAZO,
+                                     (x+lado-margen, y+margen),
+                                     (x+margen, y+lado-margen), 2)
+
+        for (f1, c1), (f2, c2) in self.laberinto.paredes:
+            if f1 == f2:
+                x, y = self.origen_x + max(c1, c2)*lado, self.origen_y + f1*lado
+                pygame.draw.line(self.ventana, TRAZO, (x, y), (x, y+lado), 3)
+            else:
+                x, y = self.origen_x + c1*lado, self.origen_y + max(f1, f2)*lado
+                pygame.draw.line(self.ventana, TRAZO, (x, y), (x+lado, y), 3)
+        pygame.draw.rect(self.ventana, TRAZO,
+                         (self.origen_x, self.origen_y,
+                          self.laberinto.columnas*lado,
+                          self.laberinto.filas*lado), 3)
+
+        fila, columna = self.laberinto.posicion
+        centro_x = self.origen_x + columna*lado + centro
+        centro_y = self.origen_y + fila*lado + centro
+        radio_agente = max(6, min(18, lado//3))
+        pygame.draw.circle(self.ventana, FONDO, (centro_x, centro_y), radio_agente)
+        pygame.draw.circle(self.ventana, TEXTO, (centro_x, centro_y), radio_agente, 2)
+        punta = max(4, radio_agente // 2)
+        pygame.draw.polygon(self.ventana, TEXTO,
+                            ((centro_x-punta//2, centro_y-punta),
+                             (centro_x+punta, centro_y),
+                             (centro_x-punta//2, centro_y+punta)))
+
+    def _dibujar_panel(self):
+        pygame.draw.rect(self.ventana, PANEL, (680, 20, 220, 640))
+        pygame.draw.rect(self.ventana, (75, 75, 75), (680, 20, 220, 640), 1)
+        escribir(self.ventana, self.fuentes, "cuerpo", "Configurar", TEXTO,
+                 posicion=(690, 36))
+        escribir(self.ventana, self.fuentes, "pequena",
+                 f"Actual: {self.laberinto.filas} × {self.laberinto.columnas}",
+                 SECUNDARIO, posicion=(690, 59))
+
+        etiquetas = {
+            "filas": "Filas", "columnas": "Columnas",
+            "obstaculos": "Obstáculos", "lodo": "Lodo", "tesoros": "Tesoros",
+            "inicio_fila": "Inicio fila", "inicio_columna": "Inicio col.",
+            "fin_fila": "Fin fila", "fin_columna": "Fin col.",
+        }
+        raton = pygame.mouse.get_pos()
+        for nombre, (menos, campo, mas) in self.controles.items():
+            y = menos.y + 6
+            escribir(self.ventana, self.fuentes, "pequena", etiquetas[nombre],
+                     SECUNDARIO, posicion=(690, y))
+            for rectangulo, signo in ((menos, "−"), (mas, "+")):
+                sobre = rectangulo.collidepoint(raton)
+                pygame.draw.rect(self.ventana, TEXTO if sobre else PANEL, rectangulo)
+                pygame.draw.rect(self.ventana, TEXTO, rectangulo, 1)
+                escribir(self.ventana, self.fuentes, "cuerpo", signo,
+                         FONDO if sobre else TEXTO, centro=rectangulo.center)
+            activo = nombre == self.campo_activo
+            pygame.draw.rect(self.ventana, LIBRE, campo)
+            pygame.draw.rect(self.ventana, RASTRO if activo else DESACTIVADO,
+                             campo, 2 if activo else 1)
+            escribir(self.ventana, self.fuentes, "pequena",
+                     self.entradas[nombre], TEXTO, centro=campo.center)
+
+        for nombre, (rectangulo, etiqueta) in self.botones.items():
+            habilitado = self._habilitado(nombre)
+            sobre = habilitado and rectangulo.collidepoint(pygame.mouse.get_pos())
+            pygame.draw.rect(self.ventana, TEXTO if sobre else PANEL, rectangulo)
+            pygame.draw.rect(self.ventana, TEXTO if habilitado else DESACTIVADO,
+                             rectangulo, 1)
+            escribir(self.ventana, self.fuentes, "pequena", etiqueta,
+                     FONDO if sobre else (TEXTO if habilitado else DESACTIVADO),
+                     centro=rectangulo.center)
+
+        escribir(self.ventana, self.fuentes, "pequena", "Estado", SECUNDARIO,
+                 posicion=(690, 532))
+        for indice, linea in enumerate(textwrap.wrap(self.mensaje, width=27)[:5]):
+            escribir(self.ventana, self.fuentes, "pequena", linea, TEXTO,
+                     posicion=(690, 554 + indice*18))
+
+    def _dibujar_muestra(self, tipo, x, y):
+        """Dibuja los símbolos geométricos de la leyenda."""
+        if tipo == "agente":
+            pygame.draw.circle(self.ventana, TRAZO, (x, y), 6, 1)
+            pygame.draw.polygon(self.ventana, TRAZO,
+                                ((x-2, y-3), (x+4, y), (x-2, y+3)))
+        elif tipo == "salida":
+            pygame.draw.rect(self.ventana, TRAZO, (x-6, y-6, 12, 12), 1)
+            pygame.draw.rect(self.ventana, TRAZO, (x-3, y-3, 6, 6), 1)
+        elif tipo == "tesoro":
+            pygame.draw.polygon(self.ventana, TRAZO,
+                                ((x, y-7), (x+7, y), (x, y+7), (x-7, y)), 1)
+        elif tipo == "lodo":
+            for desplazamiento in (-5, 0, 5):
+                pygame.draw.line(self.ventana, SECUNDARIO,
+                                 (x+desplazamiento-2, y+5),
+                                 (x+desplazamiento+2, y-5), 1)
+        else:
+            pygame.draw.line(self.ventana, TRAZO, (x-7, y), (x+7, y), 3)
+
+    def _dibujar_avisos(self):
+        activos = []
+        for aviso in self.avisos:
+            aviso[2], aviso[3] = aviso[2] - 1, aviso[3] - 6
+            if aviso[3] > 0:
+                imagen = self.fuentes["cuerpo"].render(aviso[0], True, aviso[4])
+                imagen.set_alpha(aviso[3])
+                self.ventana.blit(imagen, (aviso[1] - imagen.get_width()//2, aviso[2]))
+                activos.append(aviso)
+        self.avisos = activos
