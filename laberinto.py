@@ -4,6 +4,16 @@ import random
 
 TAMANO, CANTIDAD_LODO, CANTIDAD_OBSTACULOS = 11, 20, 20
 ACCIONES = ((-1, 0), (1, 0), (0, -1), (0, 1))
+MODOS = ("ruta", "bateria", "enemigo")
+PENALIZACIONES_PREDETERMINADAS = {
+    "paso": -1,
+    "obstaculo": -10,
+    "lodo": -2,
+    "bateria": -40,
+    "enemigo": -100,
+    "salida": 100,
+    "tesoro": 50,
+}
 
 
 def arista(origen, destino):
@@ -16,11 +26,19 @@ class Laberinto:
                  filas=TAMANO, columnas=TAMANO, inicio=None, salida=None,
                  cantidad_obstaculos=CANTIDAD_OBSTACULOS,
                  cantidad_lodo=CANTIDAD_LODO,
-                 cantidad_tesoros=None):
+                 cantidad_tesoros=None, modo="ruta", penalizaciones=None,
+                 pasos_enemigo=1, ruta_enemigo=None):
         if not 2 <= filas <= 20 or not 2 <= columnas <= 20:
             raise ValueError("El laberinto debe medir entre 2×2 y 20×20.")
 
+        if modo not in MODOS:
+            raise ValueError(f"Modo no válido: {modo}.")
         self.tesoro_obligatorio = tesoro_obligatorio
+        self.modo = modo
+        self.penalizaciones = dict(PENALIZACIONES_PREDETERMINADAS)
+        if penalizaciones:
+            self.penalizaciones.update(penalizaciones)
+        self.pasos_enemigo = max(1, int(pasos_enemigo))
         self.filas, self.columnas = filas, columnas
         self.inicio = inicio or (0, 0)
         self.salida = salida or (filas - 1, columnas - 1)
@@ -37,13 +55,24 @@ class Laberinto:
                 paredes, tesoros, lodo = distribucion
                 distribucion = paredes, tesoros, lodo, set()
             paredes, tesoros, lodo, obstaculos = distribucion
+            # En los modos con batería, las cuatro esquinas siempre son zonas
+            # transitables de recarga, incluso en cuadrículas importadas.
+            obstaculos = set(obstaculos) - self.recargas
             self.distribucion = (set(paredes), list(tesoros),
-                                 set(lodo), set(obstaculos))
+                                 set(lodo) - self.recargas, obstaculos)
             self._validar_distribucion()
+        if distribucion is None and self.modo != "ruta":
+            paredes, tesoros, lodo, obstaculos = self.distribucion
+            self.distribucion = (paredes, [t for t in tesoros if t not in self.recargas],
+                                 lodo - self.recargas, obstaculos - self.recargas)
+        self.ruta_enemigo = list(ruta_enemigo or [])
+        if self.modo == "enemigo" and not self.ruta_enemigo:
+            self.ruta_enemigo = self._crear_ruta_enemigo()
         self.reiniciar()
 
     @classmethod
-    def desde_cuadricula(cls, cuadricula, mapeo, tesoro_obligatorio=False):
+    def desde_cuadricula(cls, cuadricula, mapeo, tesoro_obligatorio=False,
+                         **configuracion):
         """Construye un laberinto desde una matriz y un mapa de símbolos."""
         filas = len(cuadricula)
         columnas = len(cuadricula[0]) if filas else 0
@@ -65,7 +94,25 @@ class Laberinto:
                         set(posiciones["obstaculo"]))
         return cls(tesoro_obligatorio, distribucion, filas=filas,
                    columnas=columnas, inicio=posiciones["inicio"][0],
-                   salida=posiciones["fin"][0])
+                   salida=posiciones["fin"][0], **configuracion)
+
+    @property
+    def recargas(self):
+        return {(0, 0), (0, self.columnas - 1),
+                (self.filas - 1, 0),
+                (self.filas - 1, self.columnas - 1)}
+
+    @property
+    def capacidad_bateria(self):
+        return self.filas + self.columnas
+
+    @property
+    def usa_bateria(self):
+        return self.modo in ("bateria", "enemigo")
+
+    @property
+    def usa_enemigo(self):
+        return self.modo == "enemigo"
 
     def _dentro(self, posicion):
         return (0 <= posicion[0] < self.filas
@@ -112,8 +159,9 @@ class Laberinto:
             actual = actual[0] + paso_fila, actual[1] + paso_columna
             camino.add(actual)
 
+        reservadas = camino | (self.recargas if self.modo != "ruta" else set())
         candidatas = [(f, c) for f in range(self.filas)
-                      for c in range(self.columnas) if (f, c) not in camino]
+                      for c in range(self.columnas) if (f, c) not in reservadas]
         maximo_obstaculos = min(
             len(candidatas),
             self.filas * self.columnas - 2 - cantidad_lodo - cantidad_tesoros)
@@ -126,13 +174,57 @@ class Laberinto:
         casillas = [(f, c) for f in range(self.filas)
                     for c in range(self.columnas)
                     if (f, c) not in obstaculos
-                    and (f, c) not in (self.inicio, self.salida)]
+                    and (f, c) not in (self.inicio, self.salida)
+                    and (self.modo == "ruta" or (f, c) not in self.recargas)]
         if cantidad_lodo + cantidad_tesoros > len(casillas):
             raise ValueError("Hay más lodo y tesoros que casillas disponibles.")
         tesoros = random.sample(casillas, cantidad_tesoros)
         libres = [casilla for casilla in casillas if casilla not in tesoros]
         lodo = set(random.sample(libres, cantidad_lodo))
         return set(), tesoros, lodo, obstaculos
+
+    def _crear_ruta_enemigo(self):
+        """Crea un paseo cerrado; el índice puede avanzar cíclicamente."""
+        libres = {(f, c) for f in range(self.filas) for c in range(self.columnas)
+                  if (f, c) not in self.distribucion[3]}
+        alejadas = [p for p in libres
+                    if p not in (self.inicio, self.salida)
+                    and min(abs(p[0] - r[0]) + abs(p[1] - r[1])
+                            for r in self.recargas) >= 2]
+        candidatas = alejadas or list(libres - self.recargas
+                                      - {self.inicio, self.salida})
+        if not candidatas:
+            return []
+        inicio = random.choice(candidatas)
+        visitadas = {inicio}
+        ruta = [inicio]
+
+        def recorrer(actual):
+            vecinos = []
+            for df, dc in ACCIONES:
+                vecino = actual[0] + df, actual[1] + dc
+                if (vecino in libres and vecino not in visitadas
+                        and arista(actual, vecino) not in self.distribucion[0]):
+                    vecinos.append(vecino)
+            random.shuffle(vecinos)
+            for vecino in vecinos:
+                visitadas.add(vecino)
+                ruta.append(vecino)
+                recorrer(vecino)
+                ruta.append(actual)
+
+        recorrer(inicio)
+        return ruta
+
+    def clonar(self):
+        """Copia las reglas conservando exactamente la patrulla del enemigo."""
+        return Laberinto(
+            self.tesoro_obligatorio, self.distribucion,
+            filas=self.filas, columnas=self.columnas,
+            inicio=self.inicio, salida=self.salida, modo=self.modo,
+            penalizaciones=self.penalizaciones,
+            pasos_enemigo=self.pasos_enemigo,
+            ruta_enemigo=self.ruta_enemigo)
 
     def _validar_distribucion(self):
         paredes, tesoros, lodo, obstaculos = self.distribucion
@@ -153,8 +245,11 @@ class Laberinto:
         self.tesoros = list(tesoros)
         self.tesoros_recogidos = set()
         self.posicion = self.inicio
+        self.bateria = self.capacidad_bateria
+        self.indice_enemigo = 0
         self.puntuacion = self.pasos = 0
         self.terminado = False
+        self.resultado = None
         return self.estado
 
     @property
@@ -162,17 +257,44 @@ class Laberinto:
         mascara = sum(1 << indice for indice, tesoro in enumerate(self.tesoros)
                       if tesoro in self.tesoros_recogidos)
         fila, columna = self.posicion
-        return mascara * self.filas * self.columnas + fila * self.columnas + columna
+        posicion = mascara * self.filas * self.columnas + fila * self.columnas + columna
+        if self.modo == "ruta":
+            return posicion
+        if self.modo == "bateria":
+            return posicion, self.bateria
+        return posicion, self.bateria, self.indice_enemigo
 
     @property
     def cantidad_estados(self):
-        return self.filas * self.columnas * (1 << len(self.tesoros))
+        cantidad = self.filas * self.columnas * (1 << len(self.tesoros))
+        if self.usa_bateria:
+            cantidad *= self.capacidad_bateria + 1
+        if self.usa_enemigo:
+            cantidad *= max(1, len(self.ruta_enemigo))
+        return cantidad
+
+    @property
+    def posicion_enemigo(self):
+        if not self.ruta_enemigo:
+            return None
+        return self.ruta_enemigo[self.indice_enemigo]
+
+    def acciones_validas(self):
+        validas = []
+        for accion, (df, dc) in enumerate(ACCIONES):
+            siguiente = self.posicion[0] + df, self.posicion[1] + dc
+            if (self._dentro(siguiente) and siguiente not in self.obstaculos
+                    and arista(self.posicion, siguiente) not in self.paredes):
+                validas.append(accion)
+        return validas or list(range(4))
 
     def mover(self, accion):
         """Mueve el agente y devuelve estado, recompensa y finalización."""
         if self.terminado:
             return self.estado, 0, True
 
+        posicion_anterior = self.posicion
+        enemigo_anterior = self.posicion_enemigo
         df, dc = ACCIONES[accion]
         siguiente = self.posicion[0] + df, self.posicion[1] + dc
         self.pasos += 1
@@ -180,18 +302,39 @@ class Laberinto:
                      or arista(self.posicion, siguiente) in self.paredes)
 
         if bloqueado:
-            recompensa = -10
+            recompensa = self.penalizaciones["obstaculo"]
         else:
             self.posicion = siguiente
-            recompensa = -2 if siguiente in self.lodo else -1
+            recompensa = (self.penalizaciones["lodo"] if siguiente in self.lodo
+                          else self.penalizaciones["paso"])
             if siguiente in self.tesoros and siguiente not in self.tesoros_recogidos:
                 self.tesoros_recogidos.add(siguiente)
-                recompensa += 50
-            recogio_todos = len(self.tesoros_recogidos) == len(self.tesoros)
-            if siguiente == self.salida and (
-                    not self.tesoro_obligatorio or recogio_todos):
-                recompensa += 100
-                self.terminado = True
+                recompensa += self.penalizaciones["tesoro"]
+
+        if self.usa_bateria:
+            self.bateria -= 1
+            if self.posicion in self.recargas:
+                self.bateria = self.capacidad_bateria
+
+        if self.usa_enemigo and self.ruta_enemigo:
+            self.indice_enemigo = ((self.indice_enemigo + self.pasos_enemigo)
+                                   % len(self.ruta_enemigo))
+            colision = (self.posicion == self.posicion_enemigo
+                        or (self.posicion == enemigo_anterior
+                            and posicion_anterior == self.posicion_enemigo))
+            if colision:
+                recompensa += self.penalizaciones["enemigo"]
+                self.terminado, self.resultado = True, "enemigo"
+
+        recogio_todos = len(self.tesoros_recogidos) == len(self.tesoros)
+        if (not self.terminado and self.posicion == self.salida
+                and (not self.tesoro_obligatorio or recogio_todos)):
+            recompensa += self.penalizaciones["salida"]
+            self.terminado, self.resultado = True, "salida"
+
+        if not self.terminado and self.usa_bateria and self.bateria <= 0:
+            recompensa += self.penalizaciones["bateria"]
+            self.terminado, self.resultado = True, "bateria"
 
         self.puntuacion += recompensa
         return self.estado, recompensa, self.terminado

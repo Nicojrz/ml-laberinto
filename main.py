@@ -15,7 +15,7 @@ def crear_fuentes():
 
 def main():
     pygame.init()
-    ventana = pygame.display.set_mode((900, 680))
+    ventana = pygame.display.set_mode((1240, 820))
     pygame.display.set_caption("Maze Q-Learning")
     reloj = pygame.time.Clock()
     juego = PantallaJuego(ventana, crear_fuentes())
