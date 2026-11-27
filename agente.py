@@ -1,7 +1,5 @@
 """Agentes tabulares con Q-Learning y una política segura verificable."""
-from collections import defaultdict
-import heapq
-import itertools
+from collections import defaultdict, deque
 import random
 
 import numpy as np
@@ -18,6 +16,9 @@ class Agente:
         self.alfa, self.gamma = alfa, gamma
         self.politica = {}
         self.ruta_planeada = []
+        self.acciones_planeadas = []
+        self._paso_plan = 0
+        self.ruta_enemigo = []
 
     def elegir_accion(self, estado, explorar=True, acciones=None):
         acciones = list(acciones or range(4))
@@ -36,24 +37,20 @@ class Agente:
         self.tabla_q[estado][accion] += self.alfa * diferencia
 
     def elegir_para_ejecucion(self, estado, acciones=None):
+        if self._paso_plan < len(self.acciones_planeadas):
+            accion = self.acciones_planeadas[self._paso_plan]
+            self._paso_plan += 1
+            return accion
         if estado in self.politica:
             return self.politica[estado]
         return self.elegir_accion(estado, explorar=False, acciones=acciones)
 
-
-def _estado_publico(laberinto, posicion, bateria, indice, mascara):
-    base = (mascara * laberinto.filas * laberinto.columnas
-            + posicion[0] * laberinto.columnas + posicion[1])
-    if laberinto.modo == "ruta":
-        return base
-    if laberinto.modo == "bateria":
-        return base, bateria
-    return base, bateria, indice
-
+    def reiniciar_ejecucion(self):
+        self._paso_plan = 0
 
 def _transicion(laberinto, estado, accion):
     """Transición pura usada por el planificador sin alterar la animación."""
-    posicion, bateria, indice, mascara = estado
+    posicion, bateria, indice = estado
     df, dc = ACCIONES[accion]
     siguiente = posicion[0] + df, posicion[1] + dc
     if (not laberinto._dentro(siguiente)
@@ -70,95 +67,138 @@ def _transicion(laberinto, estado, accion):
     indice_nuevo = indice
     if laberinto.usa_enemigo and laberinto.ruta_enemigo:
         enemigo_anterior = laberinto.ruta_enemigo[indice]
-        indice_nuevo = ((indice + laberinto.pasos_enemigo)
-                        % len(laberinto.ruta_enemigo))
+        indice_nuevo = (indice + 1) % len(laberinto.ruta_enemigo)
         enemigo_nuevo = laberinto.ruta_enemigo[indice_nuevo]
         if (siguiente == enemigo_nuevo
                 or (siguiente == enemigo_anterior and posicion == enemigo_nuevo)):
             return None
 
-    mascara_nueva = mascara
-    if siguiente in laberinto.tesoros:
-        mascara_nueva |= 1 << laberinto.tesoros.index(siguiente)
-    todos = mascara_nueva == (1 << len(laberinto.tesoros)) - 1
-    es_meta = (siguiente == laberinto.salida
-               and (not laberinto.tesoro_obligatorio or todos))
-    if laberinto.usa_bateria and bateria_nueva <= 0 and not es_meta:
+    if laberinto.usa_bateria and bateria_nueva <= 0:
         return None
-    return siguiente, bateria_nueva, indice_nuevo, mascara_nueva
+    return siguiente, bateria_nueva, indice_nuevo
 
 
-def planificar(laberinto, agente):
-    """Obtiene una ruta segura; en modo ruta minimiza estrictamente los pasos."""
-    inicial = (laberinto.inicio, laberinto.capacidad_bateria, 0, 0)
-    contador = itertools.count()
-    pendientes = [(0, next(contador), inicial)]
-    costos = {inicial: 0}
+def _distancias_a_recarga(laberinto):
+    """Distancia estática a inicio o fin para conservar batería de regreso."""
+    distancias = {recarga: 0 for recarga in laberinto.recargas}
+    pendientes = deque(laberinto.recargas)
+    while pendientes:
+        posicion = pendientes.popleft()
+        for df, dc in ACCIONES:
+            vecino = posicion[0] + df, posicion[1] + dc
+            if (vecino in laberinto.casillas_limpiables
+                    and vecino not in distancias
+                    and arista(posicion, vecino) not in laberinto.paredes):
+                distancias[vecino] = distancias[posicion] + 1
+                pendientes.append(vecino)
+    return distancias
+
+
+def _buscar(laberinto, inicial, objetivo, distancias=None,
+            conservar_regreso=False):
+    """BFS temporal: contempla batería y la fase exacta del enemigo."""
+    pendientes = deque([inicial])
     padres = {inicial: None}
     acciones = {}
     final = None
-    expansiones = 0
-
-    while pendientes and expansiones < 1_500_000:
-        costo, _, actual = heapq.heappop(pendientes)
-        if costo != costos.get(actual):
-            continue
-        expansiones += 1
-        posicion, _, _, mascara = actual
-        todos = mascara == (1 << len(laberinto.tesoros)) - 1
-        if posicion == laberinto.salida and (
-                not laberinto.tesoro_obligatorio or todos):
-            final = actual
-            break
+    while pendientes:
+        actual = pendientes.popleft()
         for accion in range(4):
             siguiente = _transicion(laberinto, actual, accion)
-            if siguiente is None:
+            if siguiente is None or siguiente in padres:
                 continue
-            # El primer modo optimiza estrictamente pasos. Los otros también
-            # consideran la penalización configurada para atravesar lodo.
-            if laberinto.modo == "ruta":
-                costo_paso = 1
-            else:
-                destino = siguiente[0]
-                recompensa = (laberinto.penalizaciones["lodo"]
-                              if destino in laberinto.lodo
-                              else laberinto.penalizaciones["paso"])
-                costo_paso = max(1, -recompensa)
-            nuevo_costo = costo + costo_paso
-            if nuevo_costo < costos.get(siguiente, float("inf")):
-                costos[siguiente] = nuevo_costo
-                padres[siguiente] = actual
-                acciones[siguiente] = accion
-                heapq.heappush(pendientes, (nuevo_costo, next(contador), siguiente))
-
+            posicion, bateria, _ = siguiente
+            if (conservar_regreso and laberinto.usa_bateria
+                    and bateria < distancias.get(posicion, float("inf"))):
+                continue
+            padres[siguiente] = actual
+            acciones[siguiente] = accion
+            if objetivo(siguiente):
+                final = siguiente
+                pendientes.clear()
+                break
+            pendientes.append(siguiente)
     if final is None:
-        return False
-
-    recorrido = []
+        return None
+    ruta = []
     actual = final
     while padres[actual] is not None:
-        anterior = padres[actual]
-        accion = acciones[actual]
-        visible = _estado_publico(laberinto, anterior[0], anterior[1],
-                                  anterior[2], anterior[3])
-        agente.politica[visible] = accion
-        recorrido.append(actual[0])
-        actual = anterior
-    agente.ruta_planeada = [laberinto.inicio] + list(reversed(recorrido))
+        ruta.append(acciones[actual])
+        actual = padres[actual]
+    return list(reversed(ruta))
+
+
+def _aplicar(laberinto, estado, acciones, visitadas, recorrido):
+    for accion in acciones:
+        estado = _transicion(laberinto, estado, accion)
+        if estado is None:
+            return None
+        visitadas.add(estado[0])
+        recorrido.append(estado[0])
+    return estado
+
+
+def planificar(laberinto, agente):
+    """Planea una cobertura completa, segura y terminada en la salida."""
+    estado = (laberinto.inicio, laberinto.capacidad_bateria, 0)
+    visitadas = {laberinto.inicio}
+    recorrido = [laberinto.inicio]
+    plan = []
+    objetivo_total = set(laberinto.casillas_limpiables)
+    distancias = _distancias_a_recarga(laberinto)
+
+    while visitadas != objetivo_total:
+        no_visitadas = objetivo_total - visitadas
+        tramo = _buscar(
+            laberinto, estado,
+            lambda candidato: candidato[0] in no_visitadas,
+            distancias, conservar_regreso=laberinto.usa_bateria)
+        if tramo is None:
+            # Si ya no se puede progresar con una reserva segura, vuelve a una
+            # estación y comienza una nueva salida con la batería completa.
+            if not laberinto.usa_bateria or estado[0] in laberinto.recargas:
+                return False
+            tramo = _buscar(
+                laberinto, estado,
+                lambda candidato: candidato[0] in laberinto.recargas)
+            if tramo is None:
+                return False
+        estado = _aplicar(laberinto, estado, tramo, visitadas, recorrido)
+        if estado is None:
+            return False
+        plan.extend(tramo)
+
+    if estado[0] != laberinto.salida:
+        tramo = _buscar(
+            laberinto, estado,
+            lambda candidato: candidato[0] == laberinto.salida)
+        if tramo is None:
+            return False
+        estado = _aplicar(laberinto, estado, tramo, visitadas, recorrido)
+        if estado is None:
+            return False
+        plan.extend(tramo)
+
+    agente.acciones_planeadas = plan
+    agente.ruta_planeada = recorrido
+    agente.ruta_enemigo = list(laberinto.ruta_enemigo)
+    agente.reiniciar_ejecucion()
     return True
 
 
-def entrenar(laberinto, episodios=12000, informar_progreso=None):
+def entrenar(laberinto, episodios=2500, informar_progreso=None):
     agente = Agente()
     limite_pasos = max(laberinto.filas * laberinto.columnas * 4,
                        laberinto.capacidad_bateria * 3)
     intervalo = max(1, episodios // 100)
     for episodio in range(episodios):
-        estado = laberinto.reiniciar()
+        laberinto.reiniciar()
+        estado = laberinto.estado_aprendizaje
         for _ in range(limite_pasos):
             validas = laberinto.acciones_validas()
             accion = agente.elegir_accion(estado, acciones=validas)
-            siguiente, recompensa, terminado = laberinto.mover(accion)
+            _, recompensa, terminado = laberinto.mover(accion)
+            siguiente = laberinto.estado_aprendizaje
             agente.aprender(estado, accion, recompensa, siguiente, terminado)
             estado = siguiente
             if terminado:
@@ -171,7 +211,16 @@ def entrenar(laberinto, episodios=12000, informar_progreso=None):
     # una mala muestra aleatoria deje la demostración sin solución.
     if informar_progreso:
         informar_progreso(92)
-    planificar(laberinto, agente)
+    encontro_plan = planificar(laberinto, agente)
+    if not encontro_plan and laberinto.usa_enemigo:
+        # La ubicación del bucle es aleatoria. Se prueban otras patrullas de la
+        # misma longitud cuando una bloquea un cuello de botella del tablero.
+        for _ in range(30):
+            laberinto.ruta_enemigo = laberinto._crear_ruta_enemigo()
+            laberinto.reiniciar()
+            if planificar(laberinto, agente):
+                encontro_plan = True
+                break
     laberinto.reiniciar()
     if informar_progreso:
         informar_progreso(100)

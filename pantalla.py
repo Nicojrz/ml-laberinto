@@ -51,7 +51,7 @@ class PantallaJuego:
             "pen_lodo": 2,
             "pen_bateria": 40,
             "pen_enemigo": 100,
-            "mov_enemigo": 1,
+            "mov_enemigo": 6,
         }
         self.entradas = {nombre: str(valor)
                          for nombre, valor in self.parametros.items()}
@@ -66,7 +66,7 @@ class PantallaJuego:
         }
         self.botones_modo = {}
         for indice, (modo, etiqueta) in enumerate(zip(
-                MODOS, ("1 · Ruta mínima", "2 · Batería", "3 · Enemigo"))):
+                MODOS, ("1 · Limpieza", "2 · Batería", "3 · Enemigo"))):
             self.botones_modo[modo] = (
                 pygame.Rect(770 + indice * 147, 72, 137, 34), etiqueta)
         self.controles = {}
@@ -271,9 +271,6 @@ class PantallaJuego:
                   self.parametros["inicio_columna"])
         fin = (self.parametros["fin_fila"], self.parametros["fin_columna"])
         reservadas = {inicio, fin}
-        if self.modo != "ruta":
-            reservadas |= {(1, 1), (1, columnas),
-                           (filas, 1), (filas, columnas)}
         disponibles = total - len(reservadas)
         distancia = (abs(self.parametros["inicio_fila"]
                          - self.parametros["fin_fila"])
@@ -295,7 +292,7 @@ class PantallaJuego:
             "fin_fila": (1, filas), "fin_columna": (1, columnas),
             "pen_paso": (1, 99), "pen_obstaculo": (1, 999),
             "pen_lodo": (1, 99), "pen_bateria": (1, 999),
-            "pen_enemigo": (1, 999), "mov_enemigo": (1, 10),
+            "pen_enemigo": (1, 999), "mov_enemigo": (2, 40),
         }
         minimo, maximo = limites[nombre]
         return minimo, max(minimo, maximo)
@@ -331,9 +328,6 @@ class PantallaJuego:
                   self.parametros["inicio_columna"])
         fin = (self.parametros["fin_fila"], self.parametros["fin_columna"])
         reservadas = {inicio, fin}
-        if self.modo != "ruta":
-            reservadas |= {(1, 1), (1, columnas),
-                           (filas, 1), (filas, columnas)}
         total_util = filas * columnas - len(reservadas)
         self.parametros["tesoros"] = min(
             self.parametros["tesoros"], 8, total_util)
@@ -371,8 +365,11 @@ class PantallaJuego:
         if version == self.version_entrenamiento:
             self.progreso = 100
             if agente.ruta_planeada:
+                if agente.ruta_enemigo:
+                    self.laberinto.ruta_enemigo = list(agente.ruta_enemigo)
+                    self.laberinto.reiniciar()
                 self.agente, self.fase = agente, self.LISTO
-                self.mensaje = (f"Entrenado: ruta segura de "
+                self.mensaje = (f"Entrenado: limpieza completa en "
                                 f"{len(agente.ruta_planeada) - 1} pasos.")
             else:
                 self.agente, self.fase = None, self.INICIAL
@@ -380,6 +377,7 @@ class PantallaJuego:
 
     def _ejecutar(self):
         self._colocar_en_inicio()
+        self.agente.reiniciar_ejecucion()
         self.fase = self.EJECUTANDO
 
     def _reiniciar(self):
@@ -409,7 +407,8 @@ class PantallaJuego:
             self.origen_y + fila*self.lado, 255,
             SECUNDARIO if cambio < 0 else TEXTO,
         ])
-        if terminado or self.movimientos >= 500:
+        limite = max(500, len(self.laberinto.casillas_limpiables) * 10)
+        if terminado or self.movimientos >= limite:
             self.fase = self.FINALIZADO
             resultados = {
                 "salida": "Salida alcanzada",
@@ -552,7 +551,7 @@ class PantallaJuego:
             "fin_fila": "Fin fila", "fin_columna": "Fin col.",
             "pen_paso": "Pen. paso", "pen_obstaculo": "Pen. choque",
             "pen_lodo": "Pen. lodo", "pen_bateria": "Pen. batería",
-            "pen_enemigo": "Pen. enemigo", "mov_enemigo": "Avance enemigo",
+            "pen_enemigo": "Pen. enemigo", "mov_enemigo": "Longitud bucle",
         }
         for indice, (nombre, (menos, campo, mas)) in enumerate(self.controles.items()):
             y = menos.y + 6
@@ -582,19 +581,21 @@ class PantallaJuego:
                      FONDO if sobre else (TEXTO if habilitado else DESACTIVADO),
                      centro=rectangulo.center)
 
-        modo_texto = {"ruta": "Ruta mínima", "bateria": "Batería",
+        modo_texto = {"ruta": "Limpieza completa", "bateria": "Batería",
                       "enemigo": "Batería + enemigo"}[self.laberinto.modo]
         detalles = [
             f"Modo activo: {modo_texto}",
-            "Bellman: α 0.10 · γ 0.95 · ε mín. 0.05",
+            "Bellman: 2500 episodios · α 0.10 · γ 0.95 · ε mín. 0.05",
+            (f"Limpieza: {len(self.laberinto.casillas_visitadas)}/"
+             f"{len(self.laberinto.casillas_limpiables)} casillas"),
         ]
         if self.laberinto.usa_bateria:
             detalles.append(
                 f"Batería: {self.laberinto.bateria}/{self.laberinto.capacidad_bateria} "
-                "· recarga en esquinas")
+                "· recarga en inicio/fin")
         if self.laberinto.usa_enemigo:
             detalles.append(
-                f"Enemigo: avanza {self.laberinto.pasos_enemigo} por turno")
+                f"Enemigo: bucle de {len(self.laberinto.ruta_enemigo)} posiciones")
         detalles.append(
             f"Penalizaciones: paso {self.laberinto.penalizaciones['paso']}, "
             f"choque {self.laberinto.penalizaciones['obstaculo']}, "
@@ -603,10 +604,10 @@ class PantallaJuego:
             f"batería {self.laberinto.penalizaciones['bateria']}, "
             f"enemigo {self.laberinto.penalizaciones['enemigo']}")
         escribir(self.ventana, self.fuentes, "pequena", "Parámetros activos", SECUNDARIO,
-                 posicion=(770, 606))
+                 posicion=(770, 596))
         for indice, linea in enumerate(detalles):
             escribir(self.ventana, self.fuentes, "pequena", linea, TEXTO,
-                     posicion=(770, 628 + indice*18))
+                     posicion=(770, 616 + indice*16))
 
         if self.fase == self.ENTRENANDO:
             pygame.draw.rect(self.ventana, DESACTIVADO, (770, 727, 420, 10))

@@ -38,7 +38,7 @@ class Laberinto:
         self.penalizaciones = dict(PENALIZACIONES_PREDETERMINADAS)
         if penalizaciones:
             self.penalizaciones.update(penalizaciones)
-        self.pasos_enemigo = max(1, int(pasos_enemigo))
+        self.pasos_enemigo = max(2, int(pasos_enemigo))
         self.filas, self.columnas = filas, columnas
         self.inicio = inicio or (0, 0)
         self.salida = salida or (filas - 1, columnas - 1)
@@ -65,6 +65,12 @@ class Laberinto:
             paredes, tesoros, lodo, obstaculos = self.distribucion
             self.distribucion = (paredes, [t for t in tesoros if t not in self.recargas],
                                  lodo - self.recargas, obstaculos - self.recargas)
+        paredes, _, _, obstaculos = self.distribucion
+        self.casillas_limpiables = sorted(self._alcanzables(paredes, obstaculos))
+        self._indice_limpieza = {
+            casilla: indice
+            for indice, casilla in enumerate(self.casillas_limpiables)
+        }
         self.ruta_enemigo = list(ruta_enemigo or [])
         if self.modo == "enemigo" and not self.ruta_enemigo:
             self.ruta_enemigo = self._crear_ruta_enemigo()
@@ -98,9 +104,7 @@ class Laberinto:
 
     @property
     def recargas(self):
-        return {(0, 0), (0, self.columnas - 1),
-                (self.filas - 1, 0),
-                (self.filas - 1, self.columnas - 1)}
+        return {self.inicio, self.salida}
 
     @property
     def capacidad_bateria(self):
@@ -159,7 +163,7 @@ class Laberinto:
             actual = actual[0] + paso_fila, actual[1] + paso_columna
             camino.add(actual)
 
-        reservadas = camino | (self.recargas if self.modo != "ruta" else set())
+        reservadas = camino
         candidatas = [(f, c) for f in range(self.filas)
                       for c in range(self.columnas) if (f, c) not in reservadas]
         maximo_obstaculos = min(
@@ -169,13 +173,48 @@ class Laberinto:
             raise ValueError(
                 f"Se permiten como máximo {maximo_obstaculos} obstáculos "
                 "con estos parámetros.")
-        obstaculos = set(random.sample(candidatas, cantidad_obstaculos))
+        # Se evita crear bolsas libres aisladas: un robot limpiador debe poder
+        # alcanzar todas las casillas que aparecen como transitables.
+        obstaculos = set()
+
+        def distancias(origen, bloqueadas):
+            valores, pendientes = {origen: 0}, deque([origen])
+            while pendientes:
+                posicion = pendientes.popleft()
+                for paso_fila, paso_columna in ACCIONES:
+                    vecino = (posicion[0] + paso_fila,
+                               posicion[1] + paso_columna)
+                    if (self._dentro(vecino) and vecino not in bloqueadas
+                            and vecino not in valores):
+                        valores[vecino] = valores[posicion] + 1
+                        pendientes.append(vecino)
+            return valores
+
+        for _ in range(500):
+            propuesta = set(random.sample(candidatas, cantidad_obstaculos))
+            libres_esperadas = self.filas * self.columnas - len(propuesta)
+            desde_inicio = distancias(self.inicio, propuesta)
+            if len(desde_inicio) != libres_esperadas:
+                continue
+            if self.usa_bateria:
+                desde_salida = distancias(self.salida, propuesta)
+                capacidad = self.capacidad_bateria
+                atendibles = all(
+                    min(2 * desde_inicio[p], 2 * desde_salida[p],
+                        desde_inicio[p] + desde_salida[p]) <= capacidad
+                    for p in desde_inicio)
+                if not atendibles:
+                    continue
+            obstaculos = propuesta
+            break
+        if cantidad_obstaculos and not obstaculos:
+            raise ValueError("No se pudo generar una distribución conectada; "
+                             "reduce la cantidad de obstáculos.")
 
         casillas = [(f, c) for f in range(self.filas)
                     for c in range(self.columnas)
                     if (f, c) not in obstaculos
-                    and (f, c) not in (self.inicio, self.salida)
-                    and (self.modo == "ruta" or (f, c) not in self.recargas)]
+                    and (f, c) not in (self.inicio, self.salida)]
         if cantidad_lodo + cantidad_tesoros > len(casillas):
             raise ValueError("Hay más lodo y tesoros que casillas disponibles.")
         tesoros = random.sample(casillas, cantidad_tesoros)
@@ -184,36 +223,57 @@ class Laberinto:
         return set(), tesoros, lodo, obstaculos
 
     def _crear_ruta_enemigo(self):
-        """Crea un paseo cerrado; el índice puede avanzar cíclicamente."""
-        libres = {(f, c) for f in range(self.filas) for c in range(self.columnas)
-                  if (f, c) not in self.distribucion[3]}
-        alejadas = [p for p in libres
-                    if p not in (self.inicio, self.salida)
-                    and min(abs(p[0] - r[0]) + abs(p[1] - r[1])
-                            for r in self.recargas) >= 2]
-        candidatas = alejadas or list(libres - self.recargas
-                                      - {self.inicio, self.salida})
+        """Crea un bucle cerrado con exactamente la longitud solicitada."""
+        libres = set(self.casillas_limpiables)
+
+        def vecinos_de(posicion, universo=libres):
+            return [
+                (posicion[0] + df, posicion[1] + dc)
+                for df, dc in ACCIONES
+                if ((posicion[0] + df, posicion[1] + dc) in universo
+                    and arista(posicion, (posicion[0] + df,
+                                          posicion[1] + dc))
+                    not in self.distribucion[0])
+            ]
+
+        # La patrulla se mantiene lejos de las estaciones y de pasillos de una
+        # sola salida para no bloquear permanentemente la limpieza.
+        alejadas = {
+            p for p in libres
+            if p not in self.recargas
+            and min(abs(p[0] - r[0]) + abs(p[1] - r[1])
+                    for r in self.recargas) >= 2
+            and len(vecinos_de(p)) >= 3
+        }
+        candidatas = list(alejadas or (libres - self.recargas))
         if not candidatas:
             return []
         inicio = random.choice(candidatas)
-        visitadas = {inicio}
-        ruta = [inicio]
+        longitud = self.pasos_enemigo
+        if longitud == 1:
+            return [inicio]
 
-        def recorrer(actual):
-            vecinos = []
-            for df, dc in ACCIONES:
-                vecino = actual[0] + df, actual[1] + dc
-                if (vecino in libres and vecino not in visitadas
-                        and arista(actual, vecino) not in self.distribucion[0]):
-                    vecinos.append(vecino)
-            random.shuffle(vecinos)
-            for vecino in vecinos:
-                visitadas.add(vecino)
-                ruta.append(vecino)
-                recorrer(vecino)
-                ruta.append(actual)
-
-        recorrer(inicio)
+        # Un camino de ida y vuelta siempre cierra el bucle. Para longitudes
+        # impares se añade una pausa en el origen, necesaria en una cuadrícula
+        # bipartita donde no existen ciclos impares sin espera.
+        profundidad = longitud // 2
+        ida = [inicio]
+        actual = inicio
+        for _ in range(profundidad):
+            vecinos = vecinos_de(actual, alejadas or libres)
+            if not vecinos:
+                break
+            preferidos = [v for v in vecinos if v not in ida]
+            actual = random.choice(preferidos or vecinos)
+            ida.append(actual)
+        if len(ida) == 1:
+            return [inicio] * longitud
+        ruta = ida + ida[-2:0:-1]
+        if longitud % 2:
+            ruta.append(inicio)
+        while len(ruta) < longitud:
+            ruta.insert(-1 if len(ruta) > 1 else 0, ruta[-1])
+        ruta = ruta[:longitud]
         return ruta
 
     def clonar(self):
@@ -235,8 +295,13 @@ class Laberinto:
             raise ValueError("La distribución contiene casillas fuera de rango.")
         if set(tesoros) & lodo or set(tesoros) & obstaculos or lodo & obstaculos:
             raise ValueError("Una casilla no puede tener dos significados.")
-        if self.salida not in self._alcanzables(paredes, obstaculos):
+        alcanzables = self._alcanzables(paredes, obstaculos)
+        if self.salida not in alcanzables:
             raise ValueError("No existe un camino entre el inicio y el fin.")
+        libres = self.filas * self.columnas - len(obstaculos)
+        if len(alcanzables) != libres:
+            raise ValueError(
+                "Todas las casillas transitables deben estar conectadas al inicio.")
         if len(tesoros) > 8:
             raise ValueError("Se permiten como máximo 8 tesoros.")
 
@@ -245,6 +310,7 @@ class Laberinto:
         self.tesoros = list(tesoros)
         self.tesoros_recogidos = set()
         self.posicion = self.inicio
+        self.casillas_visitadas = {self.inicio}
         self.bateria = self.capacidad_bateria
         self.indice_enemigo = 0
         self.puntuacion = self.pasos = 0
@@ -258,20 +324,34 @@ class Laberinto:
                       if tesoro in self.tesoros_recogidos)
         fila, columna = self.posicion
         posicion = mascara * self.filas * self.columnas + fila * self.columnas + columna
+        limpieza = sum(1 << self._indice_limpieza[casilla]
+                        for casilla in self.casillas_visitadas)
         if self.modo == "ruta":
-            return posicion
+            return posicion, limpieza
         if self.modo == "bateria":
-            return posicion, self.bateria
-        return posicion, self.bateria, self.indice_enemigo
+            return posicion, limpieza, self.bateria
+        return posicion, limpieza, self.bateria, self.indice_enemigo
 
     @property
     def cantidad_estados(self):
-        cantidad = self.filas * self.columnas * (1 << len(self.tesoros))
+        cantidad = (self.filas * self.columnas * (1 << len(self.tesoros))
+                    * (1 << len(self.casillas_limpiables)))
         if self.usa_bateria:
             cantidad *= self.capacidad_bateria + 1
         if self.usa_enemigo:
             cantidad *= max(1, len(self.ruta_enemigo))
         return cantidad
+
+    @property
+    def estado_aprendizaje(self):
+        """Abstracción compacta para que Q-Learning no guarde 2^N máscaras."""
+        posicion = self.posicion[0] * self.columnas + self.posicion[1]
+        limpiadas = len(self.casillas_visitadas)
+        if self.modo == "ruta":
+            return posicion, limpiadas
+        if self.modo == "bateria":
+            return posicion, limpiadas, self.bateria
+        return posicion, limpiadas, self.bateria, self.indice_enemigo
 
     @property
     def posicion_enemigo(self):
@@ -305,6 +385,7 @@ class Laberinto:
             recompensa = self.penalizaciones["obstaculo"]
         else:
             self.posicion = siguiente
+            self.casillas_visitadas.add(siguiente)
             recompensa = (self.penalizaciones["lodo"] if siguiente in self.lodo
                           else self.penalizaciones["paso"])
             if siguiente in self.tesoros and siguiente not in self.tesoros_recogidos:
@@ -317,7 +398,7 @@ class Laberinto:
                 self.bateria = self.capacidad_bateria
 
         if self.usa_enemigo and self.ruta_enemigo:
-            self.indice_enemigo = ((self.indice_enemigo + self.pasos_enemigo)
+            self.indice_enemigo = ((self.indice_enemigo + 1)
                                    % len(self.ruta_enemigo))
             colision = (self.posicion == self.posicion_enemigo
                         or (self.posicion == enemigo_anterior
@@ -327,7 +408,9 @@ class Laberinto:
                 self.terminado, self.resultado = True, "enemigo"
 
         recogio_todos = len(self.tesoros_recogidos) == len(self.tesoros)
+        limpio_todo = len(self.casillas_visitadas) == len(self.casillas_limpiables)
         if (not self.terminado and self.posicion == self.salida
+                and limpio_todo
                 and (not self.tesoro_obligatorio or recogio_todos)):
             recompensa += self.penalizaciones["salida"]
             self.terminado, self.resultado = True, "salida"

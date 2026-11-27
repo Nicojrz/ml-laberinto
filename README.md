@@ -7,9 +7,9 @@ Aplicación gráfica en Python que demuestra el aprendizaje por refuerzo con **Q
 - Generación de laberintos de 2×2 hasta 20×20.
 - Configuración de inicio, salida, obstáculos, lodo y tesoros.
 - Entrenamiento automático mediante una tabla Q.
-- Tres modos: ruta mínima, batería y batería con enemigo cíclico.
-- Batería de `filas + columnas` movimientos y recargas en las esquinas.
-- Velocidad de patrulla del enemigo configurable.
+- Tres modos: limpieza, batería y batería con enemigo cíclico.
+- Batería de `filas + columnas` movimientos; inicio y fin son recargas.
+- Longitud exacta del bucle de patrulla configurable.
 - Penalizaciones configurables y visibles durante la simulación.
 - Ejecución visual del recorrido y registro de movimientos.
 - Importación de cuadrículas desde archivos `.txt` o `.csv`.
@@ -40,20 +40,23 @@ python main.py
 1. Elige uno de los tres modos.
 2. Ajusta las dimensiones, los elementos y las penalizaciones.
 3. Pulsa **Generar**, o carga una cuadrícula mediante **Cargar archivo**.
-4. Selecciona **Entrenar** para iniciar las 12,000 partidas de aprendizaje.
+4. Selecciona **Entrenar** para iniciar las 2,500 partidas de aprendizaje.
 5. Cuando termine, pulsa **Ejecutar** y observa el recorrido del agente.
 
 Los obstáculos bloquean el paso, el lodo aplica penalizaciones y los tesoros producen recompensas. El agente recibe una recompensa mayor al alcanzar la salida.
 
 ### Modos
 
-- **Ruta mínima:** encuentra un camino con el menor número de movimientos.
+- **Limpieza:** visita todas las casillas transitables y sólo entonces termina
+  en la salida, procurando reducir los movimientos repetidos.
 - **Batería:** incorpora la carga al estado de Bellman. Cada acción consume una
-  unidad y pisar una esquina restaura la capacidad `filas + columnas`.
+  unidad y pisar el inicio o el fin restaura la capacidad `filas + columnas`.
 - **Enemigo:** añade al estado la posición de una patrulla cíclica. El parámetro
-  **Avance enemigo** indica cuántas posiciones recorre la patrulla por turno.
+  **Longitud bucle** fija cuántas posiciones tiene su recorrido. El enemigo
+  avanza una posición del bucle en cada turno.
 
-La tabla Q es dispersa para que los estados adicionales no reserven memoria de
-forma innecesaria. Al terminar el aprendizaje se verifica una política segura;
-esto garantiza que la demostración use la ruta mínima o evite batería agotada y
-colisiones cuando exista una solución.
+La tabla Q es dispersa y usa una representación compacta del progreso para que
+los estados adicionales no reserven memoria de forma innecesaria. Al terminar
+el aprendizaje se verifica una política segura;
+esto garantiza que la demostración cubra todas las casillas y evite batería
+agotada y colisiones cuando exista una solución.
