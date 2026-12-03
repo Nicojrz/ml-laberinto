@@ -6,7 +6,8 @@ import pygame
 
 from agente import entrenar
 from cargador import seleccionar_y_configurar
-from laberinto import Laberinto, MODOS, RECOMPENSAS_LABERINTO
+from laberinto import (Laberinto, MODOS, RECOMPENSAS_LABERINTO,
+                       MINIMO_ATAJOS_ENEMIGO)
 
 # Paleta monocromática: el contraste comunica los estados, no el color.
 FONDO, LIBRE, PANEL = (9, 9, 9), (17, 17, 17), (13, 13, 13)
@@ -23,6 +24,8 @@ def escribir(superficie, fuentes, tipo, mensaje, color, centro=None, posicion=No
 
 class PantallaJuego:
     INICIAL, ENTRENANDO, LISTO, EJECUTANDO, FINALIZADO = range(5)
+    VELOCIDADES = (0.5, 1, 2, 5, 10)
+    INTERVALO_BASE = .35
 
     def __init__(self, ventana, fuentes):
         self.ventana, self.fuentes = ventana, fuentes
@@ -39,10 +42,11 @@ class PantallaJuego:
         self.mensaje = "Configura los valores y genera un laberinto."
         self.rastro, self.avisos = [self.laberinto.posicion], []
         self.movimientos, self.ultimo_movimiento = 0, time.monotonic()
+        self.velocidad = 1
         self.parametros = {
             "filas": self.laberinto.filas,
             "columnas": self.laberinto.columnas,
-            "obstaculos": len(self.laberinto.obstaculos),
+            "atajos": 10,
             "lodo": len(self.laberinto.lodo),
             "tesoros": len(self.laberinto.tesoros),
             "inicio_fila": self.laberinto.inicio[0] + 1,
@@ -73,6 +77,10 @@ class PantallaJuego:
                         "4 · Laberinto"))):
             self.botones_modo[modo] = (
                 pygame.Rect(770 + indice * 110, 72, 104, 34), etiqueta)
+        # Velocidad de la simulación: multiplica el ritmo base de 0.35 s/paso.
+        self.botones_velocidad = {
+            factor: pygame.Rect(990 + indice * 44, 438, 40, 28)
+            for indice, factor in enumerate(self.VELOCIDADES)}
         self.controles = {}
         for indice, nombre in enumerate(self.parametros):
             columna, fila = divmod(indice, 9)
@@ -114,6 +122,10 @@ class PantallaJuego:
             if rectangulo.collidepoint(evento.pos) and self._habilitado(nombre):
                 self._confirmar_campo()
                 acciones[nombre]()
+                return
+        for factor, rectangulo in self.botones_velocidad.items():
+            if rectangulo.collidepoint(evento.pos):
+                self.velocidad = factor
                 return
         for modo, (rectangulo, _) in self.botones_modo.items():
             if rectangulo.collidepoint(evento.pos):
@@ -220,7 +232,7 @@ class PantallaJuego:
                 filas=self.parametros["filas"],
                 columnas=self.parametros["columnas"],
                 inicio=inicio, salida=salida,
-                cantidad_obstaculos=self.parametros["obstaculos"],
+                aperturas=self.parametros["atajos"],
                 cantidad_lodo=self.parametros["lodo"],
                 cantidad_tesoros=self.parametros["tesoros"],
                 **self._configuracion_agente())
@@ -284,7 +296,6 @@ class PantallaJuego:
         self.parametros.update({
             "filas": self.laberinto.filas,
             "columnas": self.laberinto.columnas,
-            "obstaculos": len(self.laberinto.obstaculos),
             "lodo": len(self.laberinto.lodo),
             "tesoros": len(self.laberinto.tesoros),
             "inicio_fila": self.laberinto.inicio[0] + 1,
@@ -323,22 +334,12 @@ class PantallaJuego:
         fin = (self.parametros["fin_fila"], self.parametros["fin_columna"])
         reservadas = {inicio, fin}
         disponibles = total - len(reservadas)
-        distancia = (abs(self.parametros["inicio_fila"]
-                         - self.parametros["fin_fila"])
-                     + abs(self.parametros["inicio_columna"]
-                           - self.parametros["fin_columna"]))
-        maximo_por_camino = total - (distancia + 1)
         limites = {
             "filas": (2, 20), "columnas": (2, 20),
-            "obstaculos": (0, min(
-                maximo_por_camino,
-                disponibles - self.parametros["lodo"]
-                - self.parametros["tesoros"])),
-            "lodo": (0, disponibles - self.parametros["obstaculos"]
-                     - self.parametros["tesoros"]),
-            "tesoros": (0, min(
-                8, disponibles - self.parametros["obstaculos"]
-                - self.parametros["lodo"])),
+            # Sin ciclos el enemigo bloquea pasillos sin alternativa.
+            "atajos": (MINIMO_ATAJOS_ENEMIGO if self.modo == "enemigo" else 0, 100),
+            "lodo": (0, disponibles - self.parametros["tesoros"]),
+            "tesoros": (0, min(8, disponibles - self.parametros["lodo"])),
             "inicio_fila": (1, filas), "inicio_columna": (1, columnas),
             "fin_fila": (1, filas), "fin_columna": (1, columnas),
             "pen_paso": (1, 99), "pen_obstaculo": (1, 999),
@@ -349,10 +350,11 @@ class PantallaJuego:
         return minimo, max(minimo, maximo)
 
     def _limitar_obstaculos(self):
-        _, maximo = self._limites_parametro("obstaculos")
-        self.parametros["obstaculos"] = min(
-            self.parametros["obstaculos"], maximo)
-        self.entradas["obstaculos"] = str(self.parametros["obstaculos"])
+        """Ajusta lodo y tesoros a las casillas disponibles."""
+        for nombre in ("tesoros", "lodo"):
+            _, maximo = self._limites_parametro(nombre)
+            self.parametros[nombre] = min(self.parametros[nombre], maximo)
+            self.entradas[nombre] = str(self.parametros[nombre])
 
     def _normalizar_parametros_dimensiones(self):
         """Mantiene válidos los demás campos al cambiar filas o columnas."""
@@ -385,6 +387,8 @@ class PantallaJuego:
         self.parametros["lodo"] = min(
             self.parametros["lodo"], total_util - self.parametros["tesoros"])
         self._limitar_obstaculos()
+        minimo, _ = self._limites_parametro("atajos")
+        self.parametros["atajos"] = max(self.parametros["atajos"], minimo)
         for nombre in self.parametros:
             self.entradas[nombre] = str(self.parametros[nombre])
 
@@ -444,7 +448,8 @@ class PantallaJuego:
 
     def actualizar(self):
         if (self.fase != self.EJECUTANDO
-                or time.monotonic() - self.ultimo_movimiento < .35):
+                or time.monotonic() - self.ultimo_movimiento
+                < self.INTERVALO_BASE / self.velocidad):
             return
         self.ultimo_movimiento = time.monotonic()
         puntuacion_anterior = self.laberinto.puntuacion
@@ -599,7 +604,7 @@ class PantallaJuego:
 
         etiquetas = {
             "filas": "Filas", "columnas": "Columnas",
-            "obstaculos": "Obstáculos", "lodo": "Lodo", "tesoros": "Tesoros",
+            "atajos": "Atajos %", "lodo": "Lodo", "tesoros": "Tesoros",
             "inicio_fila": "Inicio fila", "inicio_columna": "Inicio col.",
             "fin_fila": "Fin fila", "fin_columna": "Fin col.",
             "pen_paso": "Pen. paso", "pen_obstaculo": "Pen. choque",
@@ -623,6 +628,18 @@ class PantallaJuego:
                              campo, 2 if activo else 1)
             escribir(self.ventana, self.fuentes, "pequena",
                      self.entradas[nombre], TEXTO, centro=campo.center)
+
+        escribir(self.ventana, self.fuentes, "pequena", "Velocidad", SECUNDARIO,
+                 posicion=(990, 418))
+        for factor, rectangulo in self.botones_velocidad.items():
+            seleccionado = factor == self.velocidad
+            sobre = rectangulo.collidepoint(raton)
+            pygame.draw.rect(self.ventana,
+                             TEXTO if sobre else (DESACTIVADO if seleccionado else PANEL),
+                             rectangulo)
+            pygame.draw.rect(self.ventana, TEXTO, rectangulo, 1)
+            escribir(self.ventana, self.fuentes, "pequena", f"×{factor:g}",
+                     FONDO if sobre else TEXTO, centro=rectangulo.center)
 
         for nombre, (rectangulo, etiqueta) in self.botones.items():
             habilitado = self._habilitado(nombre)
@@ -649,8 +666,11 @@ class PantallaJuego:
                 f"meta {self.laberinto.penalizaciones['salida']}")
         else:
             detalles.append(
-                f"Limpieza: {len(self.laberinto.casillas_visitadas)}/"
-                f"{len(self.laberinto.casillas_limpiables)} casillas")
+                f"Limpieza: "
+                f"{len(self.laberinto.casillas_visitadas & set(self.laberinto.casillas_limpiables))}/"
+                f"{len(self.laberinto.casillas_limpiables)} casillas"
+                + (f" · {self.laberinto.fuera_de_alcance} fuera del alcance de la batería"
+                   if self.laberinto.fuera_de_alcance else ""))
         if self.laberinto.usa_bateria:
             detalles.append(
                 f"Batería: {self.laberinto.bateria}/{self.laberinto.capacidad_bateria} "

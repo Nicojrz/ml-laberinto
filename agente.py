@@ -80,19 +80,9 @@ def _transicion(laberinto, estado, accion):
 
 
 def _distancias_a_recarga(laberinto):
-    """Distancia estática a inicio o fin para conservar batería de regreso."""
-    distancias = {recarga: 0 for recarga in laberinto.recargas}
-    pendientes = deque(laberinto.recargas)
-    while pendientes:
-        posicion = pendientes.popleft()
-        for df, dc in ACCIONES:
-            vecino = posicion[0] + df, posicion[1] + dc
-            if (vecino in laberinto.casillas_limpiables
-                    and vecino not in distancias
-                    and arista(posicion, vecino) not in laberinto.paredes):
-                distancias[vecino] = distancias[posicion] + 1
-                pendientes.append(vecino)
-    return distancias
+    """Distancia real a inicio o fin (por cualquier casilla transitable) para
+    conservar batería de regreso."""
+    return laberinto._distancias_recarga(laberinto.paredes, laberinto.obstaculos)
 
 
 def _buscar(laberinto, inicial, objetivo, distancias=None,
