@@ -8,11 +8,56 @@ import numpy as np
 from laberinto import ACCIONES, arista
 
 
+METODOS = ("plan", "tabla_q")
+
+
+class TablaQ:
+    """Tabla Q inicializada en cero: un valor por (estado, acción).
+
+    Si el espacio de estados cabe en memoria se reserva completo como matriz
+    de NumPy; si no (p. ej. limpieza con 2^N máscaras), se guardan las filas
+    a medida que aparecen, también inicializadas en cero.
+    """
+    MAXIMO_DENSO = 2_000_000
+
+    def __init__(self, dimensiones):
+        self.dimensiones = list(dimensiones)
+        self.total_estados = 1
+        for tamano in self.dimensiones:
+            self.total_estados *= tamano
+        self.densa = self.total_estados <= self.MAXIMO_DENSO
+        if self.densa:
+            self.valores = np.zeros((self.total_estados, len(ACCIONES)))
+        else:
+            self.valores = {}
+        self.visitados = set()
+
+    def _indice(self, estado):
+        indice = 0
+        for valor, tamano in zip(estado, self.dimensiones):
+            indice = indice * tamano + valor
+        return indice
+
+    def __getitem__(self, estado):
+        indice = self._indice(estado)
+        self.visitados.add(indice)
+        if self.densa:
+            return self.valores[indice]
+        fila = self.valores.get(indice)
+        if fila is None:
+            fila = self.valores[indice] = np.zeros(len(ACCIONES))
+        return fila
+
+
 class Agente:
-    def __init__(self, alfa=.1, gamma=.95):
+    def __init__(self, alfa=.1, gamma=.95, metodo="plan", dimensiones=None):
         # Una tabla dispersa evita reservar millones de filas cuando el estado
         # también incorpora batería y fase del enemigo.
-        self.tabla_q = defaultdict(lambda: np.zeros(4, dtype=float))
+        self.metodo = metodo
+        if metodo == "tabla_q":
+            self.tabla_q = TablaQ(dimensiones)
+        else:
+            self.tabla_q = defaultdict(lambda: np.zeros(4, dtype=float))
         self.exploracion = 1.0
         self.alfa, self.gamma = alfa, gamma
         self.politica = {}
@@ -38,6 +83,9 @@ class Agente:
         self.tabla_q[estado][accion] += self.alfa * diferencia
 
     def elegir_para_ejecucion(self, estado, acciones=None):
+        if self.metodo == "tabla_q":
+            # Visualización: ε = 0 y sin actualizar Q (solo se lee la tabla).
+            return self.elegir_accion(estado, explorar=False)
         if self._paso_plan < len(self.acciones_planeadas):
             accion = self.acciones_planeadas[self._paso_plan]
             self._paso_plan += 1
@@ -230,8 +278,70 @@ def _planificar_tesoro(laberinto, agente):
     return True
 
 
-def entrenar(laberinto, episodios=2500, informar_progreso=None):
-    agente = Agente()
+def entrenar_tabla_q(laberinto, episodios=2500, alfa=.1, gamma=.95,
+                     epsilon=1.0, epsilon_minimo=.05, informar_progreso=None):
+    """Q-Learning tabular puro (sin planificador).
+
+    - Tabla Q nueva, en cero, para este entorno.
+    - Política ε-greedy sobre las 4 acciones (chocar también se aprende).
+    - Q(s,a) ← Q(s,a) + α [r + γ max_a' Q(s',a') − Q(s,a)], sin el término
+      futuro cuando s' es terminal.
+    - Episodios: se reinicia el entorno y se conserva la tabla; ε baja de
+      forma lineal hasta ε mínimo al 80 % de los episodios.
+    """
+    agente = Agente(alfa, gamma, metodo="tabla_q",
+                    dimensiones=laberinto.dimensiones_q)
+    limite_pasos = max(laberinto.filas * laberinto.columnas * 4,
+                       laberinto.capacidad_bateria * 3)
+    intervalo = max(1, episodios // 100)
+    tramo = max(1, int(episodios * .8))
+    exitos = 0
+    for episodio in range(episodios):
+        agente.exploracion = max(
+            epsilon_minimo,
+            epsilon - (epsilon - epsilon_minimo) * episodio / tramo)
+        laberinto.reiniciar()
+        estado = laberinto.estado_q
+        for _ in range(limite_pasos):
+            accion = agente.elegir_accion(estado)
+            _, recompensa, terminado = laberinto.mover(accion)
+            siguiente = laberinto.estado_q
+            agente.aprender(estado, accion, recompensa, siguiente, terminado)
+            estado = siguiente
+            if terminado:
+                break
+        exitos += laberinto.resultado == "salida"
+        if informar_progreso and episodio % intervalo == 0:
+            informar_progreso(episodio * 95 // episodios)
+    agente.exploracion = 0.0
+    agente.episodios_exitosos = exitos
+    agente.ruta_enemigo = list(laberinto.ruta_enemigo)
+    agente.evaluacion = evaluar_politica(laberinto, agente)
+    laberinto.reiniciar()
+    if informar_progreso:
+        informar_progreso(100)
+    return agente
+
+
+def evaluar_politica(laberinto, agente, limite=None):
+    """Recorre la política greedy (ε = 0, sin aprender) y resume el resultado."""
+    laberinto.reiniciar()
+    limite = limite or max(500, len(laberinto.casillas_limpiables) * 10)
+    pasos = 0
+    while not laberinto.terminado and pasos < limite:
+        laberinto.mover(agente.elegir_accion(laberinto.estado_q, explorar=False))
+        pasos += 1
+    resultado = laberinto.resultado, pasos, laberinto.puntuacion
+    laberinto.reiniciar()
+    return resultado
+
+
+def entrenar(laberinto, episodios=2500, informar_progreso=None, alfa=.1,
+             gamma=.95, epsilon=1.0, epsilon_minimo=.05):
+    """Método "Plan + Q": Q-Learning de exploración y luego un planificador
+    que garantiza una ruta válida para la demostración."""
+    agente = Agente(alfa, gamma)
+    agente.exploracion = epsilon
     limite_pasos = max(laberinto.filas * laberinto.columnas * 4,
                        laberinto.capacidad_bateria * 3)
     intervalo = max(1, episodios // 100)
@@ -247,7 +357,7 @@ def entrenar(laberinto, episodios=2500, informar_progreso=None):
             estado = siguiente
             if terminado:
                 break
-        agente.exploracion = max(.05, agente.exploracion * .999)
+        agente.exploracion = max(epsilon_minimo, agente.exploracion * .999)
         if informar_progreso and episodio % intervalo == 0:
             informar_progreso(episodio * 90 // episodios)
 

@@ -4,7 +4,7 @@ import time
 import textwrap
 import pygame
 
-from agente import entrenar
+from agente import entrenar, entrenar_tabla_q
 from cargador import seleccionar_y_configurar
 from laberinto import (Laberinto, MODOS, RECOMPENSAS_LABERINTO,
                        MINIMO_ATAJOS_ENEMIGO)
@@ -25,6 +25,9 @@ def escribir(superficie, fuentes, tipo, mensaje, color, centro=None, posicion=No
 class PantallaJuego:
     INICIAL, ENTRENANDO, LISTO, EJECUTANDO, FINALIZADO = range(5)
     VELOCIDADES = (0.5, 1, 2, 5, 10)
+    FILAS_CONTROLES = 11
+    METODOS = {"plan": "Plan + Q", "tabla_q": "Tabla Q"}
+    PASOS_PARAMETRO = {"episodios": 100}
     INTERVALO_BASE = .35
 
     def __init__(self, ventana, fuentes):
@@ -62,7 +65,14 @@ class PantallaJuego:
             # 0 = posición inicial del enemigo al azar.
             "enemigo_fila": 0,
             "enemigo_columna": 0,
+            # Hiperparámetros de aprendizaje (α, γ, ε en %, para campos enteros).
+            "alfa": 10,
+            "gamma": 95,
+            "epsilon": 100,
+            "epsilon_min": 5,
+            "episodios": 2500,
         }
+        self.metodo = "plan"
         self.entradas = {nombre: str(valor)
                          for nombre, valor in self.parametros.items()}
         self.campo_activo = None
@@ -71,8 +81,9 @@ class PantallaJuego:
             "generar": (pygame.Rect(770, 500, 140, 36), "Generar"),
             "cargar": (pygame.Rect(920, 500, 140, 36), "Cargar archivo"),
             "entrenar": (pygame.Rect(1070, 500, 140, 36), "Entrenar"),
-            "ejecutar": (pygame.Rect(770, 546, 215, 36), "Ejecutar"),
-            "reiniciar": (pygame.Rect(995, 546, 215, 36), "Reiniciar"),
+            "ejecutar": (pygame.Rect(770, 546, 140, 36), "Ejecutar"),
+            "reiniciar": (pygame.Rect(920, 546, 140, 36), "Reiniciar"),
+            "metodo": (pygame.Rect(1070, 546, 140, 36), "Método"),
         }
         self.botones_modo = {}
         for indice, (modo, etiqueta) in enumerate(zip(
@@ -82,13 +93,13 @@ class PantallaJuego:
                 pygame.Rect(770 + indice * 110, 72, 104, 34), etiqueta)
         # Velocidad de la simulación: multiplica el ritmo base de 0.35 s/paso.
         self.botones_velocidad = {
-            factor: pygame.Rect(990 + indice * 44, 458, 40, 28)
+            factor: pygame.Rect(850 + indice * 48, 592, 44, 24)
             for indice, factor in enumerate(self.VELOCIDADES)}
         self.controles = {}
         for indice, nombre in enumerate(self.parametros):
-            columna, fila = divmod(indice, 9)
+            columna, fila = divmod(indice, self.FILAS_CONTROLES)
             x = 877 + columna * 220
-            y = 126 + fila * 39
+            y = 120 + fila * 34
             self.controles[nombre] = (
                 pygame.Rect(x, y, 25, 28),
                 pygame.Rect(x + 28, y, 35, 28),
@@ -104,6 +115,7 @@ class PantallaJuego:
             "entrenar": (self.INICIAL, self.FINALIZADO),
             "ejecutar": (self.LISTO,),
             "reiniciar": (self.FINALIZADO,),
+            "metodo": (self.INICIAL, self.LISTO, self.FINALIZADO),
         }
         return self.fase in fases_permitidas[nombre]
 
@@ -120,6 +132,7 @@ class PantallaJuego:
             "entrenar": self._iniciar_entrenamiento,
             "ejecutar": self._ejecutar,
             "reiniciar": self._reiniciar,
+            "metodo": self._cambiar_metodo,
         }
         for nombre, (rectangulo, _) in self.botones.items():
             if rectangulo.collidepoint(evento.pos) and self._habilitado(nombre):
@@ -343,6 +356,7 @@ class PantallaJuego:
         self.campo_activo = None
 
     def _ajustar_parametro(self, nombre, cambio):
+        cambio *= self.PASOS_PARAMETRO.get(nombre, 1)
         minimo, maximo = self._limites_parametro(nombre)
         self.parametros[nombre] = max(
             minimo, min(maximo, self.parametros[nombre] + cambio))
@@ -355,7 +369,9 @@ class PantallaJuego:
 
     def _parametro_modificado(self, nombre):
         # Penalizaciones y enemigo se aplican al mapa cargado sin perderlo.
-        if nombre == "mov_enemigo" or nombre.startswith("enemigo_"):
+        if nombre in ("alfa", "gamma", "epsilon", "epsilon_min", "episodios"):
+            self.mensaje = "Hiperparámetros actualizados; pulsa Entrenar."
+        elif nombre == "mov_enemigo" or nombre.startswith("enemigo_"):
             self._actualizar_enemigo()
         elif self.cargado and nombre.startswith("pen_"):
             self._reconstruir_cargado()
@@ -383,6 +399,8 @@ class PantallaJuego:
             "pen_lodo": (1, 99), "pen_bateria": (1, 999),
             "pen_enemigo": (1, 999), "mov_enemigo": (1, 40),
             "enemigo_fila": (0, filas), "enemigo_columna": (0, columnas),
+            "alfa": (1, 100), "gamma": (0, 100), "epsilon": (0, 100),
+            "epsilon_min": (0, 100), "episodios": (100, 50000),
         }
         minimo, maximo = limites[nombre]
         return minimo, max(minimo, maximo)
@@ -458,7 +476,25 @@ class PantallaJuego:
             if version == self.version_entrenamiento:
                 self.progreso = valor
 
-        agente = entrenar(copia, informar_progreso=informar_progreso)
+        if self.metodo == "tabla_q":
+            agente = entrenar_tabla_q(copia, informar_progreso=informar_progreso,
+                                      **self._hiperparametros())
+            if version == self.version_entrenamiento:
+                self.progreso = 100
+                self.agente, self.fase = agente, self.LISTO
+                resultado, pasos, puntos = agente.evaluacion
+                textos = {"salida": f"llega a la meta en {pasos} pasos ({puntos} pts)",
+                          "bateria": f"se queda sin batería tras {pasos} pasos",
+                          "enemigo": f"el enemigo lo atrapa tras {pasos} pasos",
+                          None: f"no termina en {pasos} pasos"}
+                tabla = agente.tabla_q
+                self.mensaje = (
+                    f"Tabla Q: {len(tabla.visitados)} estados visitados, "
+                    f"{agente.episodios_exitosos}/{self.parametros['episodios']} "
+                    f"episodios exitosos. Política greedy: {textos[resultado]}.")
+            return
+        agente = entrenar(copia, informar_progreso=informar_progreso,
+                          **self._hiperparametros())
         if version == self.version_entrenamiento:
             self.progreso = 100
             if agente.ruta_planeada:
@@ -473,6 +509,23 @@ class PantallaJuego:
             else:
                 self.agente, self.fase = None, self.INICIAL
                 self.mensaje = "No existe una ruta segura con estos parámetros."
+
+    def _cambiar_metodo(self):
+        self.metodo = "tabla_q" if self.metodo == "plan" else "plan"
+        # Una tabla Q nueva para cada entrenamiento: se descarta la anterior.
+        self.agente, self.fase = None, self.INICIAL
+        self._colocar_en_inicio()
+        self.mensaje = f"Método de entrenamiento: {self.METODOS[self.metodo]}."
+
+    def _hiperparametros(self):
+        return {
+            "episodios": self.parametros["episodios"],
+            "alfa": self.parametros["alfa"] / 100,
+            "gamma": self.parametros["gamma"] / 100,
+            "epsilon": self.parametros["epsilon"] / 100,
+            "epsilon_minimo": min(self.parametros["epsilon_min"],
+                                  self.parametros["epsilon"]) / 100,
+        }
 
     def _ejecutar(self):
         self._colocar_en_inicio()
@@ -495,8 +548,10 @@ class PantallaJuego:
             return
         self.ultimo_movimiento = time.monotonic()
         puntuacion_anterior = self.laberinto.puntuacion
+        estado = (self.laberinto.estado_q if self.agente.metodo == "tabla_q"
+                  else self.estado)
         accion = self.agente.elegir_para_ejecucion(
-            self.estado, self.laberinto.acciones_validas())
+            estado, self.laberinto.acciones_validas())
         self.estado, _, terminado = self.laberinto.mover(accion)
         self.movimientos += 1
         self.rastro.append(self.laberinto.posicion)
@@ -663,10 +718,12 @@ class PantallaJuego:
             "pen_lodo": "Pen. lodo", "pen_bateria": "Pen. batería",
             "pen_enemigo": "Pen. enemigo", "mov_enemigo": "Longitud bucle",
             "enemigo_fila": "Enemigo fila", "enemigo_columna": "Enemigo col.",
+            "alfa": "α (%)", "gamma": "γ (%)", "epsilon": "ε inicial (%)",
+            "epsilon_min": "ε mínimo (%)", "episodios": "Episodios",
         }
         for indice, (nombre, (menos, campo, mas)) in enumerate(self.controles.items()):
             y = menos.y + 6
-            columna = indice // 9
+            columna = indice // self.FILAS_CONTROLES
             escribir(self.ventana, self.fuentes, "pequena", etiquetas[nombre],
                      SECUNDARIO, posicion=(770 + columna * 220, y))
             for rectangulo, signo in ((menos, "−"), (mas, "+")):
@@ -683,7 +740,7 @@ class PantallaJuego:
                      self.entradas[nombre], TEXTO, centro=campo.center)
 
         escribir(self.ventana, self.fuentes, "pequena", "Velocidad", SECUNDARIO,
-                 posicion=(990, 440))
+                 posicion=(770, 596))
         for factor, rectangulo in self.botones_velocidad.items():
             seleccionado = factor == self.velocidad
             sobre = rectangulo.collidepoint(raton)
@@ -695,6 +752,8 @@ class PantallaJuego:
                      FONDO if sobre else TEXTO, centro=rectangulo.center)
 
         for nombre, (rectangulo, etiqueta) in self.botones.items():
+            if nombre == "metodo":
+                etiqueta = f"Método: {self.METODOS[self.metodo]}"
             habilitado = self._habilitado(nombre)
             sobre = habilitado and rectangulo.collidepoint(pygame.mouse.get_pos())
             pygame.draw.rect(self.ventana, TEXTO if sobre else PANEL, rectangulo)
@@ -709,7 +768,11 @@ class PantallaJuego:
                       "laberinto": "Laberinto (tesoro → meta)"}[self.laberinto.modo]
         detalles = [
             f"Modo activo: {modo_texto}",
-            "Bellman: 2500 episodios · α 0.10 · γ 0.95 · ε mín. 0.05",
+            (f"Entrenamiento: {self.METODOS[self.metodo]} · "
+             f"{self.parametros['episodios']} ep. · "
+             f"α {self.parametros['alfa'] / 100:.2f} · γ {self.parametros['gamma'] / 100:.2f}"
+             f" · ε {self.parametros['epsilon'] / 100:.2f}→"
+             f"{self.parametros['epsilon_min'] / 100:.2f}"),
         ]
         if self.laberinto.objetivo == "tesoro":
             detalles.append(
@@ -731,28 +794,30 @@ class PantallaJuego:
         if self.laberinto.usa_enemigo:
             detalles.append(
                 f"Enemigo: {self._descripcion_enemigo()}")
+        penal = self.laberinto.penalizaciones
+        extras = ""
+        if self.laberinto.usa_bateria:
+            extras += f", batería {penal['bateria']}"
+        if self.laberinto.usa_enemigo:
+            extras += f", enemigo {penal['enemigo']}"
         detalles.append(
-            f"Penalizaciones: paso {self.laberinto.penalizaciones['paso']}, "
-            f"choque {self.laberinto.penalizaciones['obstaculo']}, "
-            f"lodo {self.laberinto.penalizaciones['lodo']}")
-        detalles.append(
-            f"batería {self.laberinto.penalizaciones['bateria']}, "
-            f"enemigo {self.laberinto.penalizaciones['enemigo']}")
+            f"Recompensas: paso {penal['paso']}, choque {penal['obstaculo']}, "
+            f"lodo {penal['lodo']}{extras}")
         escribir(self.ventana, self.fuentes, "pequena", "Parámetros activos", SECUNDARIO,
-                 posicion=(770, 596))
+                 posicion=(770, 626))
         for indice, linea in enumerate(detalles):
             escribir(self.ventana, self.fuentes, "pequena", linea, TEXTO,
-                     posicion=(770, 616 + indice*16))
+                     posicion=(770, 644 + indice*16))
 
         if self.fase == self.ENTRENANDO:
-            pygame.draw.rect(self.ventana, DESACTIVADO, (770, 727, 420, 10))
+            pygame.draw.rect(self.ventana, DESACTIVADO, (770, 740, 420, 6))
             pygame.draw.rect(self.ventana, RASTRO,
-                             (770, 727, int(420*self.progreso/100), 10))
+                             (770, 740, int(420*self.progreso/100), 6))
         escribir(self.ventana, self.fuentes, "pequena", "Estado", SECUNDARIO,
-                 posicion=(770, 746))
-        for indice, linea in enumerate(textwrap.wrap(self.mensaje, width=58)[:2]):
+                 posicion=(770, 750))
+        for indice, linea in enumerate(textwrap.wrap(self.mensaje, width=62)[:2]):
             escribir(self.ventana, self.fuentes, "pequena", linea, TEXTO,
-                     posicion=(770, 766 + indice*18))
+                     posicion=(770, 767 + indice*16))
 
     def _dibujar_muestra(self, tipo, x, y):
         """Dibuja los símbolos geométricos de la leyenda."""

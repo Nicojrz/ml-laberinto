@@ -437,6 +437,36 @@ class Laberinto:
         return posicion, limpiadas, self.bateria, self.indice_enemigo
 
     @property
+    def dimensiones_q(self):
+        """Tamaño de cada componente del estado de la tabla Q."""
+        dimensiones = [self.filas * self.columnas, 1 << len(self.tesoros)]
+        if self.objetivo == "limpieza":
+            dimensiones.append(1 << len(self.casillas_limpiables))
+        if self.usa_bateria:
+            dimensiones.append(self.capacidad_bateria + 1)
+        if self.usa_enemigo:
+            dimensiones.append(max(1, len(self.ruta_enemigo)))
+        return dimensiones
+
+    @property
+    def estado_q(self):
+        """Estado exacto para la tabla Q: posición, tesoros que se poseen y,
+        según el modo, casillas limpias, batería y fase del enemigo."""
+        posicion = self.posicion[0] * self.columnas + self.posicion[1]
+        tesoros = sum(1 << i for i, t in enumerate(self.tesoros)
+                      if t in self.tesoros_recogidos)
+        estado = [posicion, tesoros]
+        if self.objetivo == "limpieza":
+            estado.append(sum(1 << self._indice_limpieza[c]
+                              for c in self.casillas_visitadas
+                              if c in self._indice_limpieza))
+        if self.usa_bateria:
+            estado.append(max(0, self.bateria))
+        if self.usa_enemigo:
+            estado.append(self.indice_enemigo if self.ruta_enemigo else 0)
+        return tuple(estado)
+
+    @property
     def posicion_enemigo(self):
         if not self.ruta_enemigo:
             return None
