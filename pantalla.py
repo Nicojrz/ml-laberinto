@@ -6,7 +6,7 @@ import pygame
 
 from agente import entrenar
 from cargador import seleccionar_y_configurar
-from laberinto import Laberinto, MODOS
+from laberinto import Laberinto, MODOS, RECOMPENSAS_LABERINTO
 
 # Paleta monocromática: el contraste comunica los estados, no el color.
 FONDO, LIBRE, PANEL = (9, 9, 9), (17, 17, 17), (13, 13, 13)
@@ -28,8 +28,8 @@ class PantallaJuego:
         self.ventana, self.fuentes = ventana, fuentes
         self.laberinto = Laberinto()
         self.modo = "ruta"
-        # Reglas del laberinto cargado: "limpieza" (app) o "tesoro" (mapa).
-        self.objetivo = "limpieza"
+        # Mapa cargado desde archivo: permite reconstruirlo al cambiar de modo.
+        self.cargado = None
         self.recompensas_mapa = {}
         self.agente = None
         self.fase = self.INICIAL
@@ -69,9 +69,10 @@ class PantallaJuego:
         }
         self.botones_modo = {}
         for indice, (modo, etiqueta) in enumerate(zip(
-                MODOS, ("1 · Limpieza", "2 · Batería", "3 · Enemigo"))):
+                MODOS, ("1 · Limpieza", "2 · Batería", "3 · Enemigo",
+                        "4 · Laberinto"))):
             self.botones_modo[modo] = (
-                pygame.Rect(770 + indice * 147, 72, 137, 34), etiqueta)
+                pygame.Rect(770 + indice * 110, 72, 104, 34), etiqueta)
         self.controles = {}
         for indice, nombre in enumerate(self.parametros):
             columna, fila = divmod(indice, 9)
@@ -117,9 +118,13 @@ class PantallaJuego:
         for modo, (rectangulo, _) in self.botones_modo.items():
             if rectangulo.collidepoint(evento.pos):
                 self._confirmar_campo()
-                self.modo = modo
-                self._normalizar_parametros_dimensiones()
-                self.mensaje = "Modo modificado; pulsa Generar."
+                anterior, self.modo = self.modo, modo
+                if self.cargado:
+                    if not self._reconstruir_cargado():
+                        self.modo = anterior
+                else:
+                    self._normalizar_parametros_dimensiones()
+                    self.mensaje = "Modo modificado; pulsa Generar."
                 return
         for nombre, (menos, campo, mas) in self.controles.items():
             if campo.collidepoint(evento.pos):
@@ -178,7 +183,7 @@ class PantallaJuego:
             self._normalizar_parametros_dimensiones()
         elif nombre.startswith("inicio_") or nombre.startswith("fin_"):
             self._limitar_obstaculos()
-        self.mensaje = "Parámetros modificados; pulsa Generar."
+        self._parametro_modificado(nombre)
 
     def _configuracion_agente(self):
         penalizaciones = {
@@ -188,20 +193,22 @@ class PantallaJuego:
             "bateria": -self.parametros["pen_bateria"],
             "enemigo": -self.parametros["pen_enemigo"],
         }
-        if self.objetivo == "tesoro":
-            penalizaciones["tesoro"] = self.recompensas_mapa.get("tesoro", 10)
-            penalizaciones["salida"] = self.recompensas_mapa.get("salida", 0)
+        # Un mapa cargado impone sus premios en todos los modos; el modo
+        # laberinto usa además los premios propios de "tesoro → meta".
+        if self.recompensas_mapa:
+            for clave in ("tesoro", "salida"):
+                penalizaciones[clave] = self.recompensas_mapa[clave]
+        elif self.modo == "laberinto":
+            penalizaciones.update(RECOMPENSAS_LABERINTO)
         return {
             "modo": self.modo,
-            "objetivo": self.objetivo,
             "penalizaciones": penalizaciones,
             "pasos_enemigo": self.parametros["mov_enemigo"],
         }
 
     def _generar(self):
         self._confirmar_campo()
-        # Los laberintos generados usan las reglas originales de limpieza.
-        self.objetivo, self.recompensas_mapa = "limpieza", {}
+        self.cargado, self.recompensas_mapa = None, {}
         self.version_entrenamiento += 1
         inicio = (self.parametros["inicio_fila"] - 1,
                   self.parametros["inicio_columna"] - 1)
@@ -228,27 +235,44 @@ class PantallaJuego:
             if resultado is None:
                 return
             ruta, cuadricula, mapeo, paredes, recompensas = resultado
-            if recompensas:
-                # El mapa trae sus propias reglas: tesoro + meta y recompensas.
-                self.objetivo, self.recompensas_mapa = "tesoro", recompensas
-                for clave, nombre in (("paso", "pen_paso"), ("lodo", "pen_lodo"),
-                                      ("obstaculo", "pen_obstaculo")):
-                    minimo, maximo = self._limites_parametro(nombre)
-                    self.parametros[nombre] = max(
-                        minimo, min(maximo, -recompensas[clave]))
-            else:
-                self.objetivo, self.recompensas_mapa = "limpieza", {}
-            laberinto = Laberinto.desde_cuadricula(
-                cuadricula, mapeo, self.laberinto.tesoro_obligatorio, paredes,
-                **self._configuracion_agente())
         except (OSError, UnicodeError, ValueError, RuntimeError) as error:
             self.mensaje = f"No se pudo cargar: {error}"
             return
+        anterior = (self.modo, self.cargado, self.recompensas_mapa,
+                    dict(self.parametros))
+        if recompensas:
+            # El mapa trae sus reglas: se abre en modo laberinto (tesoro →
+            # meta) con sus recompensas; los demás modos siguen disponibles.
+            self.modo, self.recompensas_mapa = "laberinto", recompensas
+            for clave, nombre in (("paso", "pen_paso"), ("lodo", "pen_lodo"),
+                                  ("obstaculo", "pen_obstaculo")):
+                minimo, maximo = self._limites_parametro(nombre)
+                self.parametros[nombre] = max(
+                    minimo, min(maximo, -recompensas[clave]))
+        else:
+            self.recompensas_mapa = {}
+        self.cargado = (ruta.rsplit('/', 1)[-1], cuadricula, mapeo, paredes)
+        if not self._reconstruir_cargado():
+            (self.modo, self.cargado, self.recompensas_mapa,
+             self.parametros) = anterior
+            self.entradas = {n: str(v) for n, v in self.parametros.items()}
+
+    def _reconstruir_cargado(self):
+        """Vuelve a crear el mapa cargado con el modo y parámetros actuales."""
+        nombre, cuadricula, mapeo, paredes = self.cargado
+        try:
+            laberinto = Laberinto.desde_cuadricula(
+                cuadricula, mapeo, self.laberinto.tesoro_obligatorio, paredes,
+                **self._configuracion_agente())
+        except ValueError as error:
+            self.mensaje = f"No se pudo usar {nombre} en este modo: {error}"
+            return False
         self.version_entrenamiento += 1
         self.laberinto = laberinto
         self._sincronizar_parametros()
-        self._aceptar_nuevo_laberinto(
-            f"Cargado: {ruta.rsplit('/', 1)[-1]}")
+        etiqueta = self.botones_modo[self.modo][1].split("· ")[-1]
+        self._aceptar_nuevo_laberinto(f"{nombre} · modo {etiqueta}")
+        return True
 
     def _aceptar_nuevo_laberinto(self, mensaje):
         self.agente, self.fase, self.progreso = None, self.INICIAL, 0
@@ -281,7 +305,14 @@ class PantallaJuego:
             self._normalizar_parametros_dimensiones()
         elif nombre.startswith("inicio_") or nombre.startswith("fin_"):
             self._limitar_obstaculos()
-        self.mensaje = "Parámetros modificados; pulsa Generar."
+        self._parametro_modificado(nombre)
+
+    def _parametro_modificado(self, nombre):
+        # Penalizaciones y enemigo se aplican al mapa cargado sin perderlo.
+        if self.cargado and (nombre.startswith("pen_") or nombre == "mov_enemigo"):
+            self._reconstruir_cargado()
+        else:
+            self.mensaje = "Parámetros modificados; pulsa Generar."
 
     def _limites_parametro(self, nombre):
         filas = self.parametros["filas"]
@@ -604,7 +635,8 @@ class PantallaJuego:
                      centro=rectangulo.center)
 
         modo_texto = {"ruta": "Limpieza completa", "bateria": "Batería",
-                      "enemigo": "Batería + enemigo"}[self.laberinto.modo]
+                      "enemigo": "Batería + enemigo",
+                      "laberinto": "Laberinto (tesoro → meta)"}[self.laberinto.modo]
         detalles = [
             f"Modo activo: {modo_texto}",
             "Bellman: 2500 episodios · α 0.10 · γ 0.95 · ε mín. 0.05",

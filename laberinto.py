@@ -4,10 +4,13 @@ import random
 
 TAMANO, CANTIDAD_LODO, CANTIDAD_OBSTACULOS = 11, 20, 20
 ACCIONES = ((-1, 0), (1, 0), (0, -1), (0, 1))
-MODOS = ("ruta", "bateria", "enemigo")
-# "limpieza": recorrer todas las casillas y salir (reglas originales).
-# "tesoro": recoger los tesoros y llegar a la meta; una recompensa por acción.
+MODOS = ("ruta", "bateria", "enemigo", "laberinto")
+# "limpieza": recorrer todas las casillas y salir (modos ruta/batería/enemigo).
+# "tesoro": recoger los tesoros y llegar a la meta; una recompensa por acción
+# (modo laberinto).
 OBJETIVOS = ("limpieza", "tesoro")
+# Premios del modo laberinto cuando el mapa no indica otros.
+RECOMPENSAS_LABERINTO = {"tesoro": 10, "salida": 0}
 PENALIZACIONES_PREDETERMINADAS = {
     "paso": -1,
     "obstaculo": -10,
@@ -30,12 +33,14 @@ class Laberinto:
                  cantidad_obstaculos=CANTIDAD_OBSTACULOS,
                  cantidad_lodo=CANTIDAD_LODO,
                  cantidad_tesoros=None, modo="ruta", penalizaciones=None,
-                 pasos_enemigo=1, ruta_enemigo=None, objetivo="limpieza"):
+                 pasos_enemigo=1, ruta_enemigo=None, objetivo=None):
         if not 2 <= filas <= 20 or not 2 <= columnas <= 20:
             raise ValueError("El laberinto debe medir entre 2×2 y 20×20.")
 
         if modo not in MODOS:
             raise ValueError(f"Modo no válido: {modo}.")
+        if objetivo is None:
+            objetivo = "tesoro" if modo == "laberinto" else "limpieza"
         if objetivo not in OBJETIVOS:
             raise ValueError(f"Objetivo no válido: {objetivo}.")
         self.objetivo = objetivo
@@ -73,6 +78,7 @@ class Laberinto:
             self.distribucion = (paredes, [t for t in tesoros if t not in self.recargas],
                                  lodo - self.recargas, obstaculos - self.recargas)
         paredes, _, _, obstaculos = self.distribucion
+        self._capacidad = self._calcular_capacidad(paredes, obstaculos)
         self.casillas_limpiables = sorted(self._alcanzables(paredes, obstaculos))
         self._indice_limpieza = {
             casilla: indice
@@ -116,7 +122,29 @@ class Laberinto:
 
     @property
     def capacidad_bateria(self):
-        return self.filas + self.columnas
+        return getattr(self, "_capacidad", None) or self.filas + self.columnas
+
+    def _calcular_capacidad(self, paredes, obstaculos):
+        """Batería suficiente para ir y volver a la casilla más lejana.
+
+        Sin paredes basta filas + columnas; en laberintos con pasillos la
+        distancia real a una recarga puede ser mucho mayor.
+        """
+        base = self.filas + self.columnas
+        if not paredes:
+            return base
+        distancias = {r: 0 for r in self.recargas}
+        pendientes = deque(self.recargas)
+        while pendientes:
+            casilla = pendientes.popleft()
+            for df, dc in ACCIONES:
+                vecino = casilla[0] + df, casilla[1] + dc
+                if (self._dentro(vecino) and vecino not in obstaculos
+                        and vecino not in distancias
+                        and arista(casilla, vecino) not in paredes):
+                    distancias[vecino] = distancias[casilla] + 1
+                    pendientes.append(vecino)
+        return max(base, 2 * max(distancias.values()))
 
     @property
     def usa_bateria(self):
@@ -151,9 +179,44 @@ class Laberinto:
                     pendientes.append(siguiente)
         return visitadas
 
+    def _generar_laberinto(self, cantidad_lodo, cantidad_tesoros):
+        """Laberinto con paredes: árbol DFS más algunos atajos para ciclos."""
+        todas = set(self._aristas())
+        abiertas, visitadas = set(), {self.inicio}
+        pila = [self.inicio]
+        while pila:
+            actual = pila[-1]
+            vecinos = [(actual[0] + df, actual[1] + dc) for df, dc in ACCIONES]
+            vecinos = [v for v in vecinos if self._dentro(v) and v not in visitadas]
+            if not vecinos:
+                pila.pop()
+                continue
+            siguiente = random.choice(vecinos)
+            abiertas.add(arista(actual, siguiente))
+            visitadas.add(siguiente)
+            pila.append(siguiente)
+        cerradas = list(todas - abiertas)
+        random.shuffle(cerradas)
+        # Un ~10 % de paredes extra abiertas da rutas alternativas (lodo vs.
+        # rodeo), que es donde las recompensas cambian la decisión.
+        paredes = set(cerradas[len(todas) // 10:])
+        casillas = [(f, c) for f in range(self.filas)
+                    for c in range(self.columnas)
+                    if (f, c) not in (self.inicio, self.salida)]
+        if cantidad_lodo + cantidad_tesoros > len(casillas):
+            raise ValueError("Hay más lodo y tesoros que casillas disponibles.")
+        tesoros = random.sample(casillas, cantidad_tesoros)
+        libres = [c for c in casillas if c not in tesoros]
+        lodo = set(random.sample(libres, cantidad_lodo))
+        return paredes, tesoros, lodo, set()
+
     def _generar(self, cantidad_obstaculos, cantidad_lodo, cantidad_tesoros):
         """Genera obstáculos por celda y reserva un camino hasta la salida."""
         cantidad_tesoros = 2 if cantidad_tesoros is None else cantidad_tesoros
+        if self.modo == "laberinto":
+            if cantidad_lodo < 0 or not 0 <= cantidad_tesoros <= 8:
+                raise ValueError("Cantidades de lodo o tesoros no válidas.")
+            return self._generar_laberinto(cantidad_lodo, cantidad_tesoros)
         if cantidad_obstaculos < 0 or cantidad_lodo < 0 or cantidad_tesoros < 0:
             raise ValueError("Las cantidades no pueden ser negativas.")
         if cantidad_tesoros > 8:
@@ -334,7 +397,7 @@ class Laberinto:
         posicion = mascara * self.filas * self.columnas + fila * self.columnas + columna
         limpieza = sum(1 << self._indice_limpieza[casilla]
                         for casilla in self.casillas_visitadas)
-        if self.modo == "ruta":
+        if self.modo in ("ruta", "laberinto"):
             return posicion, limpieza
         if self.modo == "bateria":
             return posicion, limpieza, self.bateria
@@ -359,7 +422,7 @@ class Laberinto:
             # Lo relevante es qué tesoros ya se recogieron, no la cobertura.
             limpiadas = sum(1 << i for i, t in enumerate(self.tesoros)
                             if t in self.tesoros_recogidos)
-        if self.modo == "ruta":
+        if self.modo in ("ruta", "laberinto"):
             return posicion, limpiadas
         if self.modo == "bateria":
             return posicion, limpiadas, self.bateria
