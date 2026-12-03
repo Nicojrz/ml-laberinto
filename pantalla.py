@@ -59,6 +59,9 @@ class PantallaJuego:
             "pen_bateria": 40,
             "pen_enemigo": 100,
             "mov_enemigo": 6,
+            # 0 = posición inicial del enemigo al azar.
+            "enemigo_fila": 0,
+            "enemigo_columna": 0,
         }
         self.entradas = {nombre: str(valor)
                          for nombre, valor in self.parametros.items()}
@@ -79,7 +82,7 @@ class PantallaJuego:
                 pygame.Rect(770 + indice * 110, 72, 104, 34), etiqueta)
         # Velocidad de la simulación: multiplica el ritmo base de 0.35 s/paso.
         self.botones_velocidad = {
-            factor: pygame.Rect(990 + indice * 44, 438, 40, 28)
+            factor: pygame.Rect(990 + indice * 44, 458, 40, 28)
             for indice, factor in enumerate(self.VELOCIDADES)}
         self.controles = {}
         for indice, nombre in enumerate(self.parametros):
@@ -216,7 +219,35 @@ class PantallaJuego:
             "modo": self.modo,
             "penalizaciones": penalizaciones,
             "pasos_enemigo": self.parametros["mov_enemigo"],
+            "inicio_enemigo": self._inicio_enemigo(),
         }
+
+    def _inicio_enemigo(self):
+        fila = self.parametros["enemigo_fila"]
+        columna = self.parametros["enemigo_columna"]
+        return (fila - 1, columna - 1) if fila and columna else None
+
+    def _actualizar_enemigo(self):
+        """Rehace solo la patrulla en el laberinto actual (sin regenerarlo)."""
+        if self.cargado:
+            self._reconstruir_cargado()
+            return
+        if not self.laberinto.usa_enemigo:
+            self.mensaje = "Parámetros del enemigo guardados (modo Enemigo)."
+            return
+        anterior = (self.laberinto.pasos_enemigo, self.laberinto.inicio_enemigo,
+                    self.laberinto.ruta_enemigo)
+        self.laberinto.pasos_enemigo = self.parametros["mov_enemigo"]
+        self.laberinto.inicio_enemigo = self._inicio_enemigo()
+        try:
+            self.laberinto.ruta_enemigo = self.laberinto._crear_ruta_enemigo()
+        except ValueError as error:
+            (self.laberinto.pasos_enemigo, self.laberinto.inicio_enemigo,
+             self.laberinto.ruta_enemigo) = anterior
+            self.mensaje = str(error)
+            return
+        self.version_entrenamiento += 1
+        self._aceptar_nuevo_laberinto("Patrulla del enemigo actualizada.")
 
     def _generar(self):
         self._confirmar_campo()
@@ -303,6 +334,10 @@ class PantallaJuego:
             "fin_fila": self.laberinto.salida[0] + 1,
             "fin_columna": self.laberinto.salida[1] + 1,
         })
+        self.parametros["enemigo_fila"] = min(
+            self.parametros["enemigo_fila"], self.laberinto.filas)
+        self.parametros["enemigo_columna"] = min(
+            self.parametros["enemigo_columna"], self.laberinto.columnas)
         self.entradas = {nombre: str(valor)
                          for nombre, valor in self.parametros.items()}
         self.campo_activo = None
@@ -320,7 +355,9 @@ class PantallaJuego:
 
     def _parametro_modificado(self, nombre):
         # Penalizaciones y enemigo se aplican al mapa cargado sin perderlo.
-        if self.cargado and (nombre.startswith("pen_") or nombre == "mov_enemigo"):
+        if nombre == "mov_enemigo" or nombre.startswith("enemigo_"):
+            self._actualizar_enemigo()
+        elif self.cargado and nombre.startswith("pen_"):
             self._reconstruir_cargado()
         else:
             self.mensaje = "Parámetros modificados; pulsa Generar."
@@ -344,7 +381,8 @@ class PantallaJuego:
             "fin_fila": (1, filas), "fin_columna": (1, columnas),
             "pen_paso": (1, 99), "pen_obstaculo": (1, 999),
             "pen_lodo": (1, 99), "pen_bateria": (1, 999),
-            "pen_enemigo": (1, 999), "mov_enemigo": (2, 40),
+            "pen_enemigo": (1, 999), "mov_enemigo": (1, 40),
+            "enemigo_fila": (0, filas), "enemigo_columna": (0, columnas),
         }
         minimo, maximo = limites[nombre]
         return minimo, max(minimo, maximo)
@@ -360,6 +398,10 @@ class PantallaJuego:
         """Mantiene válidos los demás campos al cambiar filas o columnas."""
         filas = self.parametros["filas"]
         columnas = self.parametros["columnas"]
+        self.parametros["enemigo_fila"] = min(
+            self.parametros["enemigo_fila"], filas)
+        self.parametros["enemigo_columna"] = min(
+            self.parametros["enemigo_columna"], columnas)
         self.parametros["inicio_fila"] = min(
             self.parametros["inicio_fila"], filas)
         self.parametros["fin_fila"] = min(self.parametros["fin_fila"], filas)
@@ -582,6 +624,16 @@ class PantallaJuego:
                              (ex+radio//2, ey-radio//2),
                              (ex-radio//2, ey+radio//2), 2)
 
+    def _descripcion_enemigo(self):
+        ruta = self.laberinto.ruta_enemigo
+        if not ruta:
+            return "sin patrulla"
+        pasos = len(ruta) // 2
+        origen = f"({ruta[0][0] + 1}, {ruta[0][1] + 1})"
+        aviso = ("" if pasos == self.laberinto.pasos_enemigo
+                 else f" (no caben {self.laberinto.pasos_enemigo})")
+        return f"desde {origen}, {pasos} pasos ida y vuelta{aviso}"
+
     def _dibujar_panel(self):
         pygame.draw.rect(self.ventana, PANEL, (750, 20, 470, 780))
         pygame.draw.rect(self.ventana, (75, 75, 75), (750, 20, 470, 780), 1)
@@ -610,6 +662,7 @@ class PantallaJuego:
             "pen_paso": "Pen. paso", "pen_obstaculo": "Pen. choque",
             "pen_lodo": "Pen. lodo", "pen_bateria": "Pen. batería",
             "pen_enemigo": "Pen. enemigo", "mov_enemigo": "Longitud bucle",
+            "enemigo_fila": "Enemigo fila", "enemigo_columna": "Enemigo col.",
         }
         for indice, (nombre, (menos, campo, mas)) in enumerate(self.controles.items()):
             y = menos.y + 6
@@ -630,7 +683,7 @@ class PantallaJuego:
                      self.entradas[nombre], TEXTO, centro=campo.center)
 
         escribir(self.ventana, self.fuentes, "pequena", "Velocidad", SECUNDARIO,
-                 posicion=(990, 418))
+                 posicion=(990, 440))
         for factor, rectangulo in self.botones_velocidad.items():
             seleccionado = factor == self.velocidad
             sobre = rectangulo.collidepoint(raton)
@@ -677,7 +730,7 @@ class PantallaJuego:
                 "· recarga en inicio/fin")
         if self.laberinto.usa_enemigo:
             detalles.append(
-                f"Enemigo: bucle de {len(self.laberinto.ruta_enemigo)} posiciones")
+                f"Enemigo: {self._descripcion_enemigo()}")
         detalles.append(
             f"Penalizaciones: paso {self.laberinto.penalizaciones['paso']}, "
             f"choque {self.laberinto.penalizaciones['obstaculo']}, "
