@@ -1,0 +1,41 @@
++---+---+---+---+---+---+---+---+---+---+---+
+| I   L   .   .   .   .   . | .   .   .   . |
++   +---+---+   +   +---+---+   +   +---+   +
+| . | L   . | L | . | .   . | .   . | . | . |
++   +   +   +   +   +   +   +   +   +   +   +
+| .   . | L | . | .   . | L   . | . | .   . |
++---+   +   +   +   +   +---+---+   +   +   +
+| .   . | . | .   . | .   .   . | . | .   . |
++   +   +   +---+   +---+---+---+   +   +---+
+| . | .   .   . | . | .   .   . | .   .   . |
++   +---+   +---+   +   +---+   +---+---+   +
+| . | .   .   . | .   T   .   . | .   .   . |
++   +   +---+   +---+   +   +---+   +---+   +
+| .   . | . | .   L   .   . | .   . | . | . |
++   +---+   +---+   +---+---+   +   +   +   +
+| . | .   .   L   . | . | .   .   L | .   . |
++   +   +   +   +   +   +   +   +   +   +   +
+| . | .   . | .   . | .   . | . | . | .   . |
++   +   +   +   +---+---+   +   +   +---+   +
+| . | .   . | . | L   .   .   . | L   . | . |
++   +   +---+   +   +---+---+---+   +   +   +
+| .   . | .   .   . | .   .   .   . | .   M |
++---+---+---+---+---+---+---+---+---+---+---+
+
+MAPA DE 11 x 11 CASILLAS
+
+I = Inicio
+T = Tesoro
+M = Meta
+L = Lodo transitable
+. = Casilla normal
+| y - = Paredes
++ = Intersecciones de la cuadricula (no son casillas)
+Espacio entre dos casillas = Paso permitido
+
+Las lineas adicionales dibujan paredes: no representan filas extra de casillas.
+Objetivo: recoger el tesoro y despues llegar a la meta.
+Recompensas: casilla normal -1; lodo -3 por cada entrada; choque -5;
+tesoro +10 una sola vez; meta con tesoro 0 y termina.
+Entrar a la meta sin tesoro da -1 y no termina.
+Cada accion recibe una sola recompensa. Movimientos sin diagonales.

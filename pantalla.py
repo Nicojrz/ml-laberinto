@@ -28,6 +28,9 @@ class PantallaJuego:
         self.ventana, self.fuentes = ventana, fuentes
         self.laberinto = Laberinto()
         self.modo = "ruta"
+        # Reglas del laberinto cargado: "limpieza" (app) o "tesoro" (mapa).
+        self.objetivo = "limpieza"
+        self.recompensas_mapa = {}
         self.agente = None
         self.fase = self.INICIAL
         self.progreso = 0
@@ -178,20 +181,27 @@ class PantallaJuego:
         self.mensaje = "Parámetros modificados; pulsa Generar."
 
     def _configuracion_agente(self):
+        penalizaciones = {
+            "paso": -self.parametros["pen_paso"],
+            "obstaculo": -self.parametros["pen_obstaculo"],
+            "lodo": -self.parametros["pen_lodo"],
+            "bateria": -self.parametros["pen_bateria"],
+            "enemigo": -self.parametros["pen_enemigo"],
+        }
+        if self.objetivo == "tesoro":
+            penalizaciones["tesoro"] = self.recompensas_mapa.get("tesoro", 10)
+            penalizaciones["salida"] = self.recompensas_mapa.get("salida", 0)
         return {
             "modo": self.modo,
+            "objetivo": self.objetivo,
+            "penalizaciones": penalizaciones,
             "pasos_enemigo": self.parametros["mov_enemigo"],
-            "penalizaciones": {
-                "paso": -self.parametros["pen_paso"],
-                "obstaculo": -self.parametros["pen_obstaculo"],
-                "lodo": -self.parametros["pen_lodo"],
-                "bateria": -self.parametros["pen_bateria"],
-                "enemigo": -self.parametros["pen_enemigo"],
-            },
         }
 
     def _generar(self):
         self._confirmar_campo()
+        # Los laberintos generados usan las reglas originales de limpieza.
+        self.objetivo, self.recompensas_mapa = "limpieza", {}
         self.version_entrenamiento += 1
         inicio = (self.parametros["inicio_fila"] - 1,
                   self.parametros["inicio_columna"] - 1)
@@ -217,9 +227,19 @@ class PantallaJuego:
             resultado = seleccionar_y_configurar()
             if resultado is None:
                 return
-            ruta, cuadricula, mapeo = resultado
+            ruta, cuadricula, mapeo, paredes, recompensas = resultado
+            if recompensas:
+                # El mapa trae sus propias reglas: tesoro + meta y recompensas.
+                self.objetivo, self.recompensas_mapa = "tesoro", recompensas
+                for clave, nombre in (("paso", "pen_paso"), ("lodo", "pen_lodo"),
+                                      ("obstaculo", "pen_obstaculo")):
+                    minimo, maximo = self._limites_parametro(nombre)
+                    self.parametros[nombre] = max(
+                        minimo, min(maximo, -recompensas[clave]))
+            else:
+                self.objetivo, self.recompensas_mapa = "limpieza", {}
             laberinto = Laberinto.desde_cuadricula(
-                cuadricula, mapeo, self.laberinto.tesoro_obligatorio,
+                cuadricula, mapeo, self.laberinto.tesoro_obligatorio, paredes,
                 **self._configuracion_agente())
         except (OSError, UnicodeError, ValueError, RuntimeError) as error:
             self.mensaje = f"No se pudo cargar: {error}"
@@ -369,7 +389,9 @@ class PantallaJuego:
                     self.laberinto.ruta_enemigo = list(agente.ruta_enemigo)
                     self.laberinto.reiniciar()
                 self.agente, self.fase = agente, self.LISTO
-                self.mensaje = (f"Entrenado: limpieza completa en "
+                meta = ("tesoro y meta" if self.laberinto.objetivo == "tesoro"
+                        else "limpieza completa")
+                self.mensaje = (f"Entrenado: {meta} en "
                                 f"{len(agente.ruta_planeada) - 1} pasos.")
             else:
                 self.agente, self.fase = None, self.INICIAL
@@ -586,9 +608,17 @@ class PantallaJuego:
         detalles = [
             f"Modo activo: {modo_texto}",
             "Bellman: 2500 episodios · α 0.10 · γ 0.95 · ε mín. 0.05",
-            (f"Limpieza: {len(self.laberinto.casillas_visitadas)}/"
-             f"{len(self.laberinto.casillas_limpiables)} casillas"),
         ]
+        if self.laberinto.objetivo == "tesoro":
+            detalles.append(
+                f"Objetivo: tesoro ({len(self.laberinto.tesoros_recogidos)}/"
+                f"{len(self.laberinto.tesoros)}) y luego meta · "
+                f"tesoro {self.laberinto.penalizaciones['tesoro']:+d}, "
+                f"meta {self.laberinto.penalizaciones['salida']}")
+        else:
+            detalles.append(
+                f"Limpieza: {len(self.laberinto.casillas_visitadas)}/"
+                f"{len(self.laberinto.casillas_limpiables)} casillas")
         if self.laberinto.usa_bateria:
             detalles.append(
                 f"Batería: {self.laberinto.bateria}/{self.laberinto.capacidad_bateria} "

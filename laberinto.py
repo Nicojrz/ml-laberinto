@@ -5,6 +5,9 @@ import random
 TAMANO, CANTIDAD_LODO, CANTIDAD_OBSTACULOS = 11, 20, 20
 ACCIONES = ((-1, 0), (1, 0), (0, -1), (0, 1))
 MODOS = ("ruta", "bateria", "enemigo")
+# "limpieza": recorrer todas las casillas y salir (reglas originales).
+# "tesoro": recoger los tesoros y llegar a la meta; una recompensa por acción.
+OBJETIVOS = ("limpieza", "tesoro")
 PENALIZACIONES_PREDETERMINADAS = {
     "paso": -1,
     "obstaculo": -10,
@@ -27,13 +30,17 @@ class Laberinto:
                  cantidad_obstaculos=CANTIDAD_OBSTACULOS,
                  cantidad_lodo=CANTIDAD_LODO,
                  cantidad_tesoros=None, modo="ruta", penalizaciones=None,
-                 pasos_enemigo=1, ruta_enemigo=None):
+                 pasos_enemigo=1, ruta_enemigo=None, objetivo="limpieza"):
         if not 2 <= filas <= 20 or not 2 <= columnas <= 20:
             raise ValueError("El laberinto debe medir entre 2×2 y 20×20.")
 
         if modo not in MODOS:
             raise ValueError(f"Modo no válido: {modo}.")
-        self.tesoro_obligatorio = tesoro_obligatorio
+        if objetivo not in OBJETIVOS:
+            raise ValueError(f"Objetivo no válido: {objetivo}.")
+        self.objetivo = objetivo
+        # Con objetivo "tesoro" el tesoro siempre es obligatorio.
+        self.tesoro_obligatorio = tesoro_obligatorio or objetivo == "tesoro"
         self.modo = modo
         self.penalizaciones = dict(PENALIZACIONES_PREDETERMINADAS)
         if penalizaciones:
@@ -78,7 +85,7 @@ class Laberinto:
 
     @classmethod
     def desde_cuadricula(cls, cuadricula, mapeo, tesoro_obligatorio=False,
-                         **configuracion):
+                         paredes=(), **configuracion):
         """Construye un laberinto desde una matriz y un mapa de símbolos."""
         filas = len(cuadricula)
         columnas = len(cuadricula[0]) if filas else 0
@@ -96,7 +103,8 @@ class Laberinto:
         if len(posiciones["inicio"]) != 1 or len(posiciones["fin"]) != 1:
             raise ValueError("Debe existir exactamente un inicio y un fin.")
 
-        distribucion = (set(), posiciones["tesoro"], set(posiciones["lodo"]),
+        paredes = {arista(tuple(a), tuple(b)) for a, b in paredes}
+        distribucion = (paredes, posiciones["tesoro"], set(posiciones["lodo"]),
                         set(posiciones["obstaculo"]))
         return cls(tesoro_obligatorio, distribucion, filas=filas,
                    columnas=columnas, inicio=posiciones["inicio"][0],
@@ -284,7 +292,7 @@ class Laberinto:
             inicio=self.inicio, salida=self.salida, modo=self.modo,
             penalizaciones=self.penalizaciones,
             pasos_enemigo=self.pasos_enemigo,
-            ruta_enemigo=self.ruta_enemigo)
+            ruta_enemigo=self.ruta_enemigo, objetivo=self.objetivo)
 
     def _validar_distribucion(self):
         paredes, tesoros, lodo, obstaculos = self.distribucion
@@ -347,6 +355,10 @@ class Laberinto:
         """Abstracción compacta para que Q-Learning no guarde 2^N máscaras."""
         posicion = self.posicion[0] * self.columnas + self.posicion[1]
         limpiadas = len(self.casillas_visitadas)
+        if self.objetivo == "tesoro":
+            # Lo relevante es qué tesoros ya se recogieron, no la cobertura.
+            limpiadas = sum(1 << i for i, t in enumerate(self.tesoros)
+                            if t in self.tesoros_recogidos)
         if self.modo == "ruta":
             return posicion, limpiadas
         if self.modo == "bateria":
@@ -383,6 +395,21 @@ class Laberinto:
 
         if bloqueado:
             recompensa = self.penalizaciones["obstaculo"]
+        elif self.objetivo == "tesoro":
+            # Cada acción recibe una sola recompensa (no se suman).
+            self.posicion = siguiente
+            self.casillas_visitadas.add(siguiente)
+            if siguiente in self.tesoros and siguiente not in self.tesoros_recogidos:
+                self.tesoros_recogidos.add(siguiente)
+                recompensa = self.penalizaciones["tesoro"]
+            elif (siguiente == self.salida
+                  and len(self.tesoros_recogidos) == len(self.tesoros)):
+                recompensa = self.penalizaciones["salida"]
+                self.terminado, self.resultado = True, "salida"
+            elif siguiente in self.lodo:
+                recompensa = self.penalizaciones["lodo"]
+            else:
+                recompensa = self.penalizaciones["paso"]
         else:
             self.posicion = siguiente
             self.casillas_visitadas.add(siguiente)
@@ -409,7 +436,8 @@ class Laberinto:
 
         recogio_todos = len(self.tesoros_recogidos) == len(self.tesoros)
         limpio_todo = len(self.casillas_visitadas) == len(self.casillas_limpiables)
-        if (not self.terminado and self.posicion == self.salida
+        if (not self.terminado and self.objetivo == "limpieza"
+                and self.posicion == self.salida
                 and limpio_todo
                 and (not self.tesoro_obligatorio or recogio_todos)):
             recompensa += self.penalizaciones["salida"]

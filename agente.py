@@ -1,5 +1,6 @@
 """Agentes tabulares con Q-Learning y una política segura verificable."""
 from collections import defaultdict, deque
+import heapq
 import random
 
 import numpy as np
@@ -140,6 +141,8 @@ def _aplicar(laberinto, estado, acciones, visitadas, recorrido):
 
 def planificar(laberinto, agente):
     """Planea una cobertura completa, segura y terminada en la salida."""
+    if laberinto.objetivo == "tesoro":
+        return _planificar_tesoro(laberinto, agente)
     estado = (laberinto.inicio, laberinto.capacidad_bateria, 0)
     visitadas = {laberinto.inicio}
     recorrido = [laberinto.inicio]
@@ -181,6 +184,57 @@ def planificar(laberinto, agente):
 
     agente.acciones_planeadas = plan
     agente.ruta_planeada = recorrido
+    agente.ruta_enemigo = list(laberinto.ruta_enemigo)
+    agente.reiniciar_ejecucion()
+    return True
+
+
+def _planificar_tesoro(laberinto, agente):
+    """Ruta de máxima recompensa: tesoros primero y luego la meta (Dijkstra).
+
+    Cada tesoro se recoge exactamente una vez en toda ruta válida, así que su
+    premio es constante y basta con minimizar el costo de pasos y lodo.
+    """
+    tesoros = list(laberinto.tesoros)
+    completo = (1 << len(tesoros)) - 1
+    costo_paso = -laberinto.penalizaciones["paso"]
+    costo_lodo = -laberinto.penalizaciones["lodo"]
+    inicial = ((laberinto.inicio, laberinto.capacidad_bateria, 0), 0)
+    costos, padres = {inicial: 0}, {inicial: None}
+    cola, contador, final = [(0, 0, inicial)], 1, None
+    while cola:
+        costo, _, nodo = heapq.heappop(cola)
+        if costo > costos[nodo]:
+            continue
+        estado, mascara = nodo
+        if estado[0] == laberinto.salida and mascara == completo:
+            final = nodo
+            break
+        for accion in range(4):
+            siguiente = _transicion(laberinto, estado, accion)
+            if siguiente is None:
+                continue
+            posicion = siguiente[0]
+            nueva = mascara
+            if posicion in tesoros:
+                nueva |= 1 << tesoros.index(posicion)
+            paso = costo_lodo if posicion in laberinto.lodo else costo_paso
+            nodo_nuevo = (siguiente, nueva)
+            if costo + paso < costos.get(nodo_nuevo, float("inf")):
+                costos[nodo_nuevo] = costo + paso
+                padres[nodo_nuevo] = (nodo, accion)
+                heapq.heappush(cola, (costo + paso, contador, nodo_nuevo))
+                contador += 1
+    if final is None:
+        return False
+    plan, recorrido, nodo = [], [], final
+    while padres[nodo] is not None:
+        recorrido.append(nodo[0][0])
+        nodo, accion = padres[nodo]
+        plan.append(accion)
+    recorrido.append(laberinto.inicio)
+    agente.acciones_planeadas = list(reversed(plan))
+    agente.ruta_planeada = list(reversed(recorrido))
     agente.ruta_enemigo = list(laberinto.ruta_enemigo)
     agente.reiniciar_ejecucion()
     return True
