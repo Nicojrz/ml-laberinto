@@ -4,7 +4,7 @@ import time
 import textwrap
 import pygame
 
-from agente import entrenar, entrenar_tabla_q
+from agente import entrenar_bellman, entrenar_tabla_q, limite_ejecucion
 from cargador import seleccionar_y_configurar
 from laberinto import (Laberinto, MODOS, RECOMPENSAS_LABERINTO,
                        MINIMO_ATAJOS_ENEMIGO)
@@ -26,7 +26,7 @@ class PantallaJuego:
     INICIAL, ENTRENANDO, LISTO, EJECUTANDO, FINALIZADO = range(5)
     VELOCIDADES = (0.5, 1, 2, 5, 10)
     FILAS_CONTROLES = 11
-    METODOS = {"plan": "Plan + Q", "tabla_q": "Tabla Q"}
+    METODOS = {"bellman": "Bellman", "tabla_q": "Tabla Q"}
     PASOS_PARAMETRO = {"episodios": 100}
     INTERVALO_BASE = .35
 
@@ -59,20 +59,20 @@ class PantallaJuego:
             "pen_paso": 1,
             "pen_obstaculo": 10,
             "pen_lodo": 2,
-            "pen_bateria": 40,
-            "pen_enemigo": 100,
+            "pen_bateria": 200,
+            "pen_enemigo": 200,
             "mov_enemigo": 6,
             # 0 = posición inicial del enemigo al azar.
             "enemigo_fila": 0,
             "enemigo_columna": 0,
             # Hiperparámetros de aprendizaje (α, γ, ε en %, para campos enteros).
             "alfa": 10,
-            "gamma": 95,
+            "gamma": 99,
             "epsilon": 100,
             "epsilon_min": 5,
             "episodios": 2500,
         }
-        self.metodo = "plan"
+        self.metodo = "bellman"
         self.entradas = {nombre: str(valor)
                          for nombre, valor in self.parametros.items()}
         self.campo_activo = None
@@ -476,43 +476,37 @@ class PantallaJuego:
             if version == self.version_entrenamiento:
                 self.progreso = valor
 
-        if self.metodo == "tabla_q":
-            agente = entrenar_tabla_q(copia, informar_progreso=informar_progreso,
-                                      **self._hiperparametros())
+        entrenar = (entrenar_tabla_q if self.metodo == "tabla_q"
+                    else entrenar_bellman)
+        try:
+            agente = entrenar(copia, informar_progreso=informar_progreso,
+                              **self._hiperparametros())
+        except (ValueError, MemoryError) as error:
             if version == self.version_entrenamiento:
-                self.progreso = 100
-                self.agente, self.fase = agente, self.LISTO
-                resultado, pasos, puntos = agente.evaluacion
-                textos = {"salida": f"llega a la meta en {pasos} pasos ({puntos} pts)",
-                          "bateria": f"se queda sin batería tras {pasos} pasos",
-                          "enemigo": f"el enemigo lo atrapa tras {pasos} pasos",
-                          None: f"no termina en {pasos} pasos"}
-                tabla = agente.tabla_q
-                self.mensaje = (
-                    f"Tabla Q: {len(tabla.visitados)} estados visitados, "
-                    f"{agente.episodios_exitosos}/{self.parametros['episodios']} "
-                    f"episodios exitosos. Política greedy: {textos[resultado]}.")
-            return
-        agente = entrenar(copia, informar_progreso=informar_progreso,
-                          **self._hiperparametros())
-        if version == self.version_entrenamiento:
-            self.progreso = 100
-            if agente.ruta_planeada:
-                if agente.ruta_enemigo:
-                    self.laberinto.ruta_enemigo = list(agente.ruta_enemigo)
-                    self.laberinto.reiniciar()
-                self.agente, self.fase = agente, self.LISTO
-                meta = ("tesoro y meta" if self.laberinto.objetivo == "tesoro"
-                        else "limpieza completa")
-                self.mensaje = (f"Entrenado: {meta} en "
-                                f"{len(agente.ruta_planeada) - 1} pasos.")
-            else:
                 self.agente, self.fase = None, self.INICIAL
-                self.mensaje = "No existe una ruta segura con estos parámetros."
+                self.mensaje = f"No se pudo entrenar: {error}"
+            return
+        if version != self.version_entrenamiento:
+            return
+        resultado, pasos, puntos = agente.evaluacion
+        textos = {"salida": f"llega a la meta en {pasos} pasos ({puntos} pts)",
+                  "bateria": f"se queda sin batería tras {pasos} pasos",
+                  "enemigo": f"el enemigo lo atrapa tras {pasos} pasos",
+                  None: f"no termina en {pasos} pasos"}
+        if agente.metodo == "tabla_q":
+            resumen = (f"Tabla Q: {len(agente.tabla_q.visitados):,} estados "
+                       f"visitados, {agente.episodios_exitosos}/"
+                       f"{self.parametros['episodios']} episodios exitosos.")
+        else:
+            resumen = (f"Bellman: {agente.total_estados:,} estados, "
+                       f"{agente.iteraciones:,} barridos.")
+        self.progreso = 100
+        self.agente, self.fase = agente, self.LISTO
+        self.mensaje = f"{resumen} Política (ε = 0): {textos[resultado]}."
 
     def _cambiar_metodo(self):
-        self.metodo = "tabla_q" if self.metodo == "plan" else "plan"
-        # Una tabla Q nueva para cada entrenamiento: se descarta la anterior.
+        self.metodo = "tabla_q" if self.metodo == "bellman" else "bellman"
+        # Una tabla nueva para cada entrenamiento: se descarta la anterior.
         self.agente, self.fase = None, self.INICIAL
         self._colocar_en_inicio()
         self.mensaje = f"Método de entrenamiento: {self.METODOS[self.metodo]}."
@@ -529,7 +523,6 @@ class PantallaJuego:
 
     def _ejecutar(self):
         self._colocar_en_inicio()
-        self.agente.reiniciar_ejecucion()
         self.fase = self.EJECUTANDO
 
     def _reiniciar(self):
@@ -548,10 +541,8 @@ class PantallaJuego:
             return
         self.ultimo_movimiento = time.monotonic()
         puntuacion_anterior = self.laberinto.puntuacion
-        estado = (self.laberinto.estado_q if self.agente.metodo == "tabla_q"
-                  else self.estado)
-        accion = self.agente.elegir_para_ejecucion(
-            estado, self.laberinto.acciones_validas())
+        # Visualización: ε = 0 y sin actualizar la tabla.
+        accion = self.agente.elegir_accion(self.estado, explorar=False)
         self.estado, _, terminado = self.laberinto.mover(accion)
         self.movimientos += 1
         self.rastro.append(self.laberinto.posicion)
@@ -562,7 +553,7 @@ class PantallaJuego:
             self.origen_y + fila*self.lado, 255,
             SECUNDARIO if cambio < 0 else TEXTO,
         ])
-        limite = max(500, len(self.laberinto.casillas_limpiables) * 10)
+        limite = limite_ejecucion(self.laberinto)
         if terminado or self.movimientos >= limite:
             self.fase = self.FINALIZADO
             resultados = {
@@ -653,6 +644,15 @@ class PantallaJuego:
                          (self.origen_x, self.origen_y,
                           self.laberinto.columnas*lado,
                           self.laberinto.filas*lado), 3)
+
+        objetivo = self.laberinto.casilla_objetivo
+        if objetivo is not None and not self.laberinto.terminado:
+            # Siguiente casilla del orden de limpieza.
+            margen = max(2, lado // 10)
+            pygame.draw.rect(self.ventana, RASTRO,
+                             (self.origen_x + objetivo[1]*lado + margen,
+                              self.origen_y + objetivo[0]*lado + margen,
+                              lado - 2*margen, lado - 2*margen), 2)
 
         fila, columna = self.laberinto.posicion
         centro_x = self.origen_x + columna*lado + centro
@@ -769,10 +769,12 @@ class PantallaJuego:
         detalles = [
             f"Modo activo: {modo_texto}",
             (f"Entrenamiento: {self.METODOS[self.metodo]} · "
-             f"{self.parametros['episodios']} ep. · "
-             f"α {self.parametros['alfa'] / 100:.2f} · γ {self.parametros['gamma'] / 100:.2f}"
-             f" · ε {self.parametros['epsilon'] / 100:.2f}→"
-             f"{self.parametros['epsilon_min'] / 100:.2f}"),
+             f"γ {self.parametros['gamma'] / 100:.2f}"
+             + ("" if self.metodo == "bellman" else
+                f" · {self.parametros['episodios']} ep. · "
+                f"α {self.parametros['alfa'] / 100:.2f}"
+                f" · ε {self.parametros['epsilon'] / 100:.2f}→"
+                f"{self.parametros['epsilon_min'] / 100:.2f}")),
         ]
         if self.laberinto.objetivo == "tesoro":
             detalles.append(
@@ -782,9 +784,9 @@ class PantallaJuego:
                 f"meta {self.laberinto.penalizaciones['salida']}")
         else:
             detalles.append(
-                f"Limpieza: "
-                f"{len(self.laberinto.casillas_visitadas & set(self.laberinto.casillas_limpiables))}/"
-                f"{len(self.laberinto.casillas_limpiables)} casillas"
+                f"Limpieza en orden: {self.laberinto.limpiadas}/"
+                f"{len(self.laberinto.orden_limpieza)} casillas "
+                f"(+{self.laberinto.penalizaciones['limpiar']} c/u)"
                 + (f" · {self.laberinto.fuera_de_alcance} fuera del alcance de la batería"
                    if self.laberinto.fuera_de_alcance else ""))
         if self.laberinto.usa_bateria:

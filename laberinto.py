@@ -17,10 +17,12 @@ PENALIZACIONES_PREDETERMINADAS = {
     "paso": -1,
     "obstaculo": -10,
     "lodo": -2,
-    "bateria": -40,
-    "enemigo": -100,
+    "bateria": -200,
+    "enemigo": -200,
     "salida": 100,
     "tesoro": 50,
+    # Premio por limpiar la siguiente casilla del orden de limpieza.
+    "limpiar": 10,
 }
 
 
@@ -105,10 +107,7 @@ class Laberinto:
         # Casillas transitables que la batería no permite atender.
         self.fuera_de_alcance = (len(self._alcanzables(paredes, obstaculos))
                                  - len(self.casillas_limpiables))
-        self._indice_limpieza = {
-            casilla: indice
-            for indice, casilla in enumerate(self.casillas_limpiables)
-        }
+        self.orden_limpieza = self._ordenar_limpieza(paredes, obstaculos)
         self.ruta_enemigo = list(ruta_enemigo or [])
         if self.modo == "enemigo" and not self.ruta_enemigo:
             self.ruta_enemigo = self._crear_ruta_enemigo()
@@ -206,6 +205,32 @@ class Laberinto:
                     pendientes.append(vecino)
         return distancias
 
+    def _ordenar_limpieza(self, paredes, obstaculos):
+        """Orden fijo de limpieza: recorrido en profundidad desde el inicio.
+
+        Guardar qué casillas están limpias exige 2^N estados; con un orden
+        fijo basta guardar cuántas van (k), y la casilla siguiente suele ser
+        vecina de la anterior.
+        """
+        limpiables = set(self.casillas_limpiables)
+        orden, visitadas, pila = [], set(), [self.inicio]
+        while pila:
+            casilla = pila.pop()
+            if casilla in visitadas:
+                continue
+            visitadas.add(casilla)
+            orden.append(casilla)
+            for df, dc in reversed(ACCIONES):
+                vecino = casilla[0] + df, casilla[1] + dc
+                if (vecino in limpiables and vecino not in visitadas
+                        and vecino not in obstaculos
+                        and arista(casilla, vecino) not in paredes):
+                    pila.append(vecino)
+        # Casillas limpiables a las que solo se llega cruzando otras que no lo
+        # son (fuera del alcance de la batería): se agregan al final.
+        orden += [c for c in self.casillas_limpiables if c not in visitadas]
+        return orden
+
     def _alcanzables(self, paredes, obstaculos=frozenset()):
         if self.inicio in obstaculos:
             return set()
@@ -297,7 +322,72 @@ class Laberinto:
             aperturas = max(aperturas, MINIMO_ATAJOS_ENEMIGO)
         return self._generar_laberinto(cantidad_lodo, cantidad_tesoros, aperturas)
 
-    def _crear_ruta_enemigo(self):
+    def _crear_ruta_enemigo(self, intentos=60):
+        """Patrulla que no deja ninguna casilla imposible de limpiar.
+
+        Una patrulla aleatoria puede encerrar un callejón sin salida; se
+        prueban otras hasta encontrar una segura (o se usa la última).
+        """
+        ruta = []
+        for _ in range(intentos):
+            ruta = self._trazar_ruta_enemigo()
+            if self._patrulla_segura(ruta):
+                break
+        return ruta
+
+    def _patrulla_segura(self, ruta):
+        """¿Se puede limpiar cada casilla sin chocar con el enemigo ni agotar
+        la batería, y volver después a una recarga?
+
+        Búsqueda en (posición, fase, batería): hacia adelante desde el
+        inicio y luego hacia atrás desde las recargas.
+        """
+        if not ruta:
+            return True
+        paredes, _, _, obstaculos = self.distribucion
+        largo, capacidad = len(ruta), self.capacidad_bateria
+        recargas = self.recargas
+
+        def sucesores(nodo):
+            posicion, fase, bateria = nodo
+            fase_nueva = (fase + 1) % largo
+            antes, despues = ruta[fase], ruta[fase_nueva]
+            for df, dc in ACCIONES:
+                siguiente = posicion[0] + df, posicion[1] + dc
+                if (not self._dentro(siguiente) or siguiente in obstaculos
+                        or arista(posicion, siguiente) in paredes):
+                    siguiente = posicion
+                if siguiente == despues or (siguiente == antes
+                                            and posicion == despues):
+                    continue
+                carga = capacidad if siguiente in recargas else bateria - 1
+                if carga > 0:
+                    yield siguiente, fase_nueva, carga
+
+        inicial = (self.inicio, 0, capacidad)
+        alcanzados, pendientes = {inicial}, deque([inicial])
+        anteriores = {}
+        while pendientes:
+            nodo = pendientes.popleft()
+            for siguiente in sucesores(nodo):
+                anteriores.setdefault(siguiente, []).append(nodo)
+                if siguiente not in alcanzados:
+                    alcanzados.add(siguiente)
+                    pendientes.append(siguiente)
+        regreso = {n for n in alcanzados if n[0] in recargas}
+        if not any(n[0] == self.salida for n in regreso):
+            return False
+        pendientes = deque(regreso)
+        while pendientes:
+            nodo = pendientes.popleft()
+            for anterior in anteriores.get(nodo, ()):
+                if anterior not in regreso:
+                    regreso.add(anterior)
+                    pendientes.append(anterior)
+        seguras = {posicion for posicion, _, _ in regreso}
+        return seguras.issuperset(self.casillas_limpiables)
+
+    def _trazar_ruta_enemigo(self):
         """Camino fijo de `pasos_enemigo` pasos que se recorre ida y vuelta.
 
         Empieza en `inicio_enemigo` (o en una casilla al azar), nunca pisa
@@ -389,6 +479,8 @@ class Laberinto:
         self.tesoros_recogidos = set()
         self.posicion = self.inicio
         self.casillas_visitadas = {self.inicio}
+        # Casillas del orden de limpieza ya atendidas (el inicio es la 1.ª).
+        self.limpiadas = 1 if self.objetivo == "limpieza" else 0
         self.bateria = self.capacidad_bateria
         self.indice_enemigo = 0
         self.puntuacion = self.pasos = 0
@@ -397,69 +489,48 @@ class Laberinto:
         return self.estado
 
     @property
-    def estado(self):
-        mascara = sum(1 << indice for indice, tesoro in enumerate(self.tesoros)
-                      if tesoro in self.tesoros_recogidos)
-        fila, columna = self.posicion
-        posicion = mascara * self.filas * self.columnas + fila * self.columnas + columna
-        limpieza = sum(1 << self._indice_limpieza[casilla]
-                        for casilla in self.casillas_visitadas
-                        if casilla in self._indice_limpieza)
-        if self.modo in ("ruta", "laberinto"):
-            return posicion, limpieza
-        if self.modo == "bateria":
-            return posicion, limpieza, self.bateria
-        return posicion, limpieza, self.bateria, self.indice_enemigo
+    def casilla_objetivo(self):
+        """Siguiente casilla por limpiar (o la salida cuando ya no quedan)."""
+        if self.objetivo != "limpieza":
+            return None
+        if self.limpiadas < len(self.orden_limpieza):
+            return self.orden_limpieza[self.limpiadas]
+        return self.salida
 
     @property
-    def cantidad_estados(self):
-        cantidad = (self.filas * self.columnas * (1 << len(self.tesoros))
-                    * (1 << len(self.casillas_limpiables)))
-        if self.usa_bateria:
-            cantidad *= self.capacidad_bateria + 1
-        if self.usa_enemigo:
-            cantidad *= max(1, len(self.ruta_enemigo))
-        return cantidad
+    def dimensiones(self):
+        """Tamaño de cada componente del estado, en el mismo orden.
 
-    @property
-    def estado_aprendizaje(self):
-        """Abstracción compacta para que Q-Learning no guarde 2^N máscaras."""
-        posicion = self.posicion[0] * self.columnas + self.posicion[1]
-        limpiadas = len(self.casillas_visitadas)
-        if self.objetivo == "tesoro":
-            # Lo relevante es qué tesoros ya se recogieron, no la cobertura.
-            limpiadas = sum(1 << i for i, t in enumerate(self.tesoros)
-                            if t in self.tesoros_recogidos)
-        if self.modo in ("ruta", "laberinto"):
-            return posicion, limpiadas
-        if self.modo == "bateria":
-            return posicion, limpiadas, self.bateria
-        return posicion, limpiadas, self.bateria, self.indice_enemigo
-
-    @property
-    def dimensiones_q(self):
-        """Tamaño de cada componente del estado de la tabla Q."""
-        dimensiones = [self.filas * self.columnas, 1 << len(self.tesoros)]
+        El progreso va primero: solo puede crecer, lo que permite resolver
+        la ecuación de Bellman por capas (de la última a la primera).
+        """
         if self.objetivo == "limpieza":
-            dimensiones.append(1 << len(self.casillas_limpiables))
+            progreso = len(self.orden_limpieza) + 1
+        else:
+            progreso = 1 << len(self.tesoros)
+        dimensiones = [progreso, self.filas * self.columnas]
         if self.usa_bateria:
             dimensiones.append(self.capacidad_bateria + 1)
         if self.usa_enemigo:
             dimensiones.append(max(1, len(self.ruta_enemigo)))
-        return dimensiones
+        return tuple(dimensiones)
 
     @property
-    def estado_q(self):
-        """Estado exacto para la tabla Q: posición, tesoros que se poseen y,
-        según el modo, casillas limpias, batería y fase del enemigo."""
-        posicion = self.posicion[0] * self.columnas + self.posicion[1]
-        tesoros = sum(1 << i for i, t in enumerate(self.tesoros)
-                      if t in self.tesoros_recogidos)
-        estado = [posicion, tesoros]
+    def estado(self):
+        """Estado de Bellman y de la tabla Q: toda la información necesaria.
+
+        - progreso: tesoros que se poseen (máscara de bits) en el modo
+          laberinto, o cuántas casillas del orden de limpieza van limpias;
+        - posición del agente;
+        - batería restante (modos batería y enemigo);
+        - fase de la patrulla del enemigo (modo enemigo).
+        """
         if self.objetivo == "limpieza":
-            estado.append(sum(1 << self._indice_limpieza[c]
-                              for c in self.casillas_visitadas
-                              if c in self._indice_limpieza))
+            progreso = self.limpiadas
+        else:
+            progreso = sum(1 << i for i, t in enumerate(self.tesoros)
+                           if t in self.tesoros_recogidos)
+        estado = [progreso, self.posicion[0] * self.columnas + self.posicion[1]]
         if self.usa_bateria:
             estado.append(max(0, self.bateria))
         if self.usa_enemigo:
@@ -471,6 +542,10 @@ class Laberinto:
         if not self.ruta_enemigo:
             return None
         return self.ruta_enemigo[self.indice_enemigo]
+
+    @property
+    def limpio_todo(self):
+        return self.limpiadas >= len(self.orden_limpieza)
 
     def acciones_validas(self):
         validas = []
@@ -516,9 +591,13 @@ class Laberinto:
             self.casillas_visitadas.add(siguiente)
             recompensa = (self.penalizaciones["lodo"] if siguiente in self.lodo
                           else self.penalizaciones["paso"])
-            if siguiente in self.tesoros and siguiente not in self.tesoros_recogidos:
-                self.tesoros_recogidos.add(siguiente)
-                recompensa += self.penalizaciones["tesoro"]
+            if siguiente == self.casilla_objetivo and not self.limpio_todo:
+                # Se limpia la siguiente casilla del orden (y su tesoro).
+                self.limpiadas += 1
+                recompensa += self.penalizaciones["limpiar"]
+                if siguiente in self.tesoros:
+                    self.tesoros_recogidos.add(siguiente)
+                    recompensa += self.penalizaciones["tesoro"]
 
         if self.usa_bateria:
             self.bateria -= 1
@@ -535,12 +614,9 @@ class Laberinto:
                 recompensa += self.penalizaciones["enemigo"]
                 self.terminado, self.resultado = True, "enemigo"
 
-        recogio_todos = len(self.tesoros_recogidos) == len(self.tesoros)
-        limpio_todo = self.casillas_visitadas.issuperset(self.casillas_limpiables)
+        # Limpiar todo el orden implica haber recogido todos los tesoros.
         if (not self.terminado and self.objetivo == "limpieza"
-                and self.posicion == self.salida
-                and limpio_todo
-                and (not self.tesoro_obligatorio or recogio_todos)):
+                and self.posicion == self.salida and self.limpio_todo):
             recompensa += self.penalizaciones["salida"]
             self.terminado, self.resultado = True, "salida"
 
