@@ -4,20 +4,16 @@ from pantalla import PantallaJuego
 
 
 def crear_fuentes():
-    # primera fuente disponible de la lista, en tres tamaños
+    # primera fuente disponible de la lista, en los dos tamaños que usa la pantalla
     familia = pygame.font.match_font("arial,helvetica,dejavusans")
-    return {
-        "titulo": pygame.font.Font(familia, 36),
-        "cuerpo": pygame.font.Font(familia, 18),
-        "pequena": pygame.font.Font(familia, 14),
-        "icono": pygame.font.Font(familia, 20),
-    }
+    return {"cuerpo": pygame.font.Font(familia, 18),
+            "pequena": pygame.font.Font(familia, 14)}
 
 
 def main():
     pygame.init()
     ventana = pygame.display.set_mode((1240, 820))
-    pygame.display.set_caption("Maze Q-Learning")
+    pygame.display.set_caption("Laberinto (Bellman) y robot limpiador (Tabla Q)")
     reloj = pygame.time.Clock()
     juego = PantallaJuego(ventana, crear_fuentes())
 
