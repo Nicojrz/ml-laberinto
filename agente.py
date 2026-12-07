@@ -1,58 +1,50 @@
-"""Dos agentes tabulares sobre el mismo estado del laberinto.
-
-- Bellman: iteración de valores con el modelo conocido del entorno,
-  V(s) ← maxₐ [r(s,a) + γ V(s')].
-- Tabla Q: Q-Learning sin modelo; aprende solo de la experiencia,
-  Q(s,a) ← Q(s,a) + α [r + γ maxₐ' Q(s',a') − Q(s,a)].
-
-El estado (ver Laberinto.estado) es (progreso, posición[, batería][, fase
-del enemigo]). El progreso solo crece, así que Bellman se resuelve por capas.
-"""
+# agentes tabulares: iteración de valores (bellman) y q-learning (tabla q)
 import random
 
 import numpy as np
 
-from laberinto import ACCIONES, arista
+from laberinto import ACCIONES
 
-
-METODOS = ("bellman", "tabla_q")
-# Más estados que esto no caben en memoria para la iteración de valores.
+# más estados que esto no caben en memoria para la iteración de valores
 MAXIMO_ESTADOS_BELLMAN = 30_000_000
 
 
 def _indice(estado, dimensiones):
+    # convierte la tupla de estado en un número de fila (orden fila mayor)
     indice = 0
     for valor, tamano in zip(estado, dimensiones):
         indice = indice * tamano + valor
     return indice
 
 
-def _mejor_accion(valores):
-    """Acción de mayor valor; los empates se rompen al azar."""
-    mejor = np.max(valores)
-    return random.choice(np.flatnonzero(valores == mejor).tolist())
+def limite_pasos(laberinto):
+    # pasos máximos de un episodio o de la ejecución visual
+    return max(500, 4 * laberinto.filas * laberinto.columnas,
+               10 * len(laberinto.objetivos))
 
 
-# --------------------------------------------------------------------------
-# Tabla Q
-# --------------------------------------------------------------------------
+def evaluar_politica(laberinto, agente):
+    # recorre la política greedy (ε = 0, sin aprender) y resume el resultado
+    estado = laberinto.reiniciar()
+    while not laberinto.terminado and laberinto.pasos < limite_pasos(laberinto):
+        estado, _, _ = laberinto.mover(agente.elegir_accion(estado, explorar=False))
+    resultado = laberinto.resultado, laberinto.pasos, laberinto.puntuacion
+    laberinto.reiniciar()
+    return resultado
+
+
+# ---------- tabla q ----------
 
 class TablaQ:
-    """Tabla Q inicializada en cero: un valor por (estado, acción).
-
-    Si el espacio de estados cabe en memoria se reserva completo como matriz
-    de NumPy; si no, se crean las filas (también en cero) cuando aparecen.
-    """
+    # un valor por (estado, acción), todos en cero al empezar
     MAXIMO_DENSO = 2_000_000
 
     def __init__(self, dimensiones):
         self.dimensiones = tuple(dimensiones)
-        self.total_estados = int(np.prod(self.dimensiones))
-        self.densa = self.total_estados <= self.MAXIMO_DENSO
-        if self.densa:
-            self.valores = np.zeros((self.total_estados, len(ACCIONES)))
-        else:
-            self.valores = {}
+        total = int(np.prod(self.dimensiones))
+        # matriz completa si cabe; si no, filas creadas (en cero) al aparecer
+        self.densa = total <= self.MAXIMO_DENSO
+        self.valores = np.zeros((total, len(ACCIONES))) if self.densa else {}
         self.visitados = set()
 
     def __getitem__(self, estado):
@@ -60,265 +52,197 @@ class TablaQ:
         self.visitados.add(indice)
         if self.densa:
             return self.valores[indice]
-        fila = self.valores.get(indice)
-        if fila is None:
-            fila = self.valores[indice] = np.zeros(len(ACCIONES))
-        return fila
+        if indice not in self.valores:
+            self.valores[indice] = np.zeros(len(ACCIONES))
+        return self.valores[indice]
 
 
 class AgenteQ:
     metodo = "tabla_q"
 
-    def __init__(self, dimensiones, alfa=.1, gamma=.95, epsilon=1.0):
+    def __init__(self, dimensiones, alfa, gamma, epsilon):
         self.tabla_q = TablaQ(dimensiones)
-        self.alfa, self.gamma, self.exploracion = alfa, gamma, epsilon
+        self.alfa, self.gamma, self.epsilon = alfa, gamma, epsilon
 
     def elegir_accion(self, estado, explorar=True):
-        """ε-greedy: al azar con probabilidad ε; si no, la de mayor Q."""
-        if explorar and random.random() < self.exploracion:
+        # ε-greedy: al azar con probabilidad ε; si no, la de mayor q (empates al azar)
+        if explorar and random.random() < self.epsilon:
             return random.randrange(len(ACCIONES))
-        return _mejor_accion(self.tabla_q[estado])
+        valores = self.tabla_q[estado]
+        return random.choice(np.flatnonzero(valores == valores.max()).tolist())
 
     def aprender(self, estado, accion, recompensa, siguiente, terminado):
-        """Actualiza únicamente la entrada Q(s, a)."""
-        futuro = 0.0 if terminado else np.max(self.tabla_q[siguiente])
-        objetivo = recompensa + self.gamma * futuro
+        # q(s,a) ← q(s,a) + α [r + γ maxₐ' q(s',a') − q(s,a)], sin futuro si s' es terminal
+        futuro = 0.0 if terminado else self.tabla_q[siguiente].max()
         fila = self.tabla_q[estado]
-        fila[accion] += self.alfa * (objetivo - fila[accion])
+        fila[accion] += self.alfa * (recompensa + self.gamma * futuro - fila[accion])
 
 
-def entrenar_tabla_q(laberinto, episodios=2500, alfa=.1, gamma=.95,
-                     epsilon=1.0, epsilon_minimo=.05, informar_progreso=None):
-    """Q-Learning tabular por episodios.
-
-    - Tabla Q nueva, en cero, para cada entorno (cada entrenamiento).
-    - Política ε-greedy sobre las 4 acciones (chocar también se aprende).
-    - Tras cada acción se observa (r, s') y se actualiza solo Q(s, a); sin
-      término futuro cuando s' es terminal.
-    - Cada episodio reinicia el entorno y conserva la tabla; ε baja de forma
-      lineal hasta ε mínimo al 80 % de los episodios.
-    """
+def entrenar_tabla_q(laberinto, episodios=2500, alfa=.5, gamma=.99, epsilon=1.0,
+                     epsilon_minimo=0.0, informar_progreso=None):
+    # tabla nueva en cero para este entorno; se conserva entre episodios
     agente = AgenteQ(laberinto.dimensiones, alfa, gamma, epsilon)
-    limite_pasos = _limite_pasos(laberinto)
-    intervalo = max(1, episodios // 100)
-    tramo = max(1, int(episodios * .8))
+    # ε baja en línea recta hasta ε mínimo a mitad del entrenamiento
+    tramo = max(1, episodios // 2)
+    limite = limite_pasos(laberinto)
+    sin_avance = 2 * laberinto.filas * laberinto.columnas
     exitos = 0
     for episodio in range(episodios):
-        agente.exploracion = max(
-            epsilon_minimo,
-            epsilon - (epsilon - epsilon_minimo) * episodio / tramo)
+        agente.epsilon = max(epsilon_minimo,
+                             epsilon - (epsilon - epsilon_minimo) * episodio / tramo)
+        # cada episodio reinicia el entorno
         estado = laberinto.reiniciar()
-        for _ in range(limite_pasos):
+        ultimo_avance = 0
+        while not laberinto.terminado and laberinto.pasos < limite:
             accion = agente.elegir_accion(estado)
             siguiente, recompensa, terminado = laberinto.mover(accion)
+            # solo se actualiza la entrada (estado, acción) recién usada
             agente.aprender(estado, accion, recompensa, siguiente, terminado)
+            if siguiente[0] != estado[0]:
+                ultimo_avance = laberinto.pasos
             estado = siguiente
-            if terminado:
+            # se corta el episodio si da vueltas sin avanzar (p. ej. junto a una recarga)
+            if laberinto.pasos - ultimo_avance > sin_avance:
                 break
         exitos += laberinto.resultado == "salida"
-        if informar_progreso and episodio % intervalo == 0:
+        if informar_progreso and episodio % max(1, episodios // 100) == 0:
             informar_progreso(episodio * 95 // episodios)
-    # Visualización: ε = 0 y sin actualizar Q.
-    agente.exploracion = 0.0
+    # para visualizar: ε = 0 y sin actualizar q
+    agente.epsilon = 0.0
     agente.episodios_exitosos = exitos
     agente.evaluacion = evaluar_politica(laberinto, agente)
-    laberinto.reiniciar()
-    if informar_progreso:
-        informar_progreso(100)
     return agente
 
 
-# --------------------------------------------------------------------------
-# Ecuación de Bellman (iteración de valores)
-# --------------------------------------------------------------------------
+# ---------- ecuación de bellman ----------
 
 class AgenteBellman:
     metodo = "bellman"
 
-    def __init__(self, dimensiones, valores, politica, iteraciones):
+    def __init__(self, dimensiones, politica, iteraciones):
         self.dimensiones = tuple(dimensiones)
-        self.valores, self.politica = valores, politica
-        self.iteraciones = iteraciones
+        self.politica, self.iteraciones = politica, iteraciones
+        self.total_estados = len(politica)
 
     def elegir_accion(self, estado, explorar=False):
         return int(self.politica[_indice(estado, self.dimensiones)])
 
 
 class _Modelo:
-    """Modelo exacto del entorno (las mismas reglas que Laberinto.mover)
-    vectorizado con NumPy para una capa de progreso completa."""
+    # reglas de laberinto.mover vectorizadas con numpy para una capa de avance completa
 
-    def __init__(self, laberinto):
-        lab = self.laberinto = laberinto
+    def __init__(self, lab):
+        self.lab = lab
         self.dimensiones = lab.dimensiones
-        self.capas = self.dimensiones[0]
-        self.tamano_capa = int(np.prod(self.dimensiones[1:]))
-        filas, columnas = lab.filas, lab.columnas
-        total = filas * columnas
-        self.celda = lambda posicion: posicion[0] * columnas + posicion[1]
-
-        self.destino = np.full((total, len(ACCIONES)), -1, dtype=np.int64)
-        for f in range(filas):
-            for c in range(columnas):
-                for accion, (df, dc) in enumerate(ACCIONES):
-                    siguiente = f + df, c + dc
-                    if (lab._dentro(siguiente)
-                            and siguiente not in lab.obstaculos
-                            and arista((f, c), siguiente) not in lab.paredes):
-                        self.destino[f * columnas + c, accion] = self.celda(
-                            siguiente)
-        self.lodo = np.zeros(total, dtype=bool)
-        self.lodo[[self.celda(c) for c in lab.lodo]] = True
-        self.recarga = np.zeros(total, dtype=bool)
-        self.recarga[[self.celda(c) for c in lab.recargas]] = True
-        self.bit_tesoro = np.full(total, -1, dtype=np.int64)
+        celda = lambda casilla: casilla[0] * lab.columnas + casilla[1]
+        total = lab.filas * lab.columnas
+        posiciones = [(f, c) for f in range(lab.filas) for c in range(lab.columnas)]
+        # destino[p, a]: casilla tras la acción (la misma si choca)
+        self.destino = np.array(
+            [[celda((f + df, c + dc)) if lab.transitable((f, c), (f + df, c + dc))
+              else celda((f, c)) for df, dc in ACCIONES] for f, c in posiciones])
+        self.lodo = np.isin(np.arange(total), [celda(c) for c in lab.lodo])
+        self.recarga = np.isin(np.arange(total), [celda(c) for c in lab.recargas])
+        self.bit_tesoro = np.full(total, -1)
         for indice, tesoro in enumerate(lab.tesoros):
-            self.bit_tesoro[self.celda(tesoro)] = indice
-        self.salida = self.celda(lab.salida)
-        orden = [self.celda(c) for c in lab.orden_limpieza]
-        # objetivo[k] = casilla por limpiar con k limpias (−1: ya no quedan).
-        self.objetivo = np.array(orden + [-1], dtype=np.int64)
-        self.ruta = np.array([self.celda(c) for c in lab.ruta_enemigo],
-                             dtype=np.int64)
+            self.bit_tesoro[celda(tesoro)] = indice
+        self.salida = celda(lab.salida)
+        # objetivo de cada avance k; con todo cumplido el objetivo es la salida
+        destinos = list(lab.objetivos) + [lab.salida]
+        self.objetivo = np.array([celda(c) for c in destinos])
+        if lab.objetivo == "limpieza":
+            # distancia[k, p]: pasos desde p hasta el objetivo k (para la guía)
+            self.distancia = np.array(
+                [[lab.distancias(o).get(p, 0) for p in posiciones] for o in destinos])
+        self.ruta = np.array([celda(c) for c in lab.ruta_enemigo], dtype=int)
 
-    def capa(self, progreso):
-        """Transiciones de todos los estados con este progreso.
-
-        Devuelve (siguiente, recompensa, terminal), cada uno de forma
-        (estados de la capa, acciones).
-        """
-        lab, pen = self.laberinto, self.laberinto.penalizaciones
+    def capa(self, avance):
+        # transiciones de todos los estados con este avance: (siguiente, recompensa, terminal)
+        lab, r = self.lab, self.lab.recompensas
         resto = self.dimensiones[1:]
         ejes = np.indices(resto).reshape(len(resto), -1)
         posicion = ejes[0][:, None]
-        bateria = ejes[1][:, None] if lab.usa_bateria else None
-        fase = ejes[-1][:, None] if lab.usa_enemigo else None
-        g = np.int64(progreso)
-
-        destino = self.destino[posicion[:, 0]]
-        bloqueado = destino < 0
-        nueva = np.where(bloqueado, posicion, destino)
-        paso = np.where(self.lodo[nueva], pen["lodo"], pen["paso"])
-        recompensa = np.where(bloqueado, pen["obstaculo"], paso).astype(float)
+        nueva = self.destino[ejes[0]]
+        bloqueado = nueva == posicion
+        recompensa = np.where(bloqueado, r["obstaculo"],
+                              np.where(self.lodo[nueva], r["lodo"], r["paso"])).astype(float)
         terminal = np.zeros(nueva.shape, dtype=bool)
 
         if lab.objetivo == "tesoro":
-            bit = self.bit_tesoro[nueva]
-            nuevo_tesoro = (~bloqueado & (bit >= 0)
-                            & (((g >> np.maximum(bit, 0)) & 1) == 0))
-            progreso_nuevo = np.where(
-                nuevo_tesoro, g | (1 << np.maximum(bit, 0)), g)
-            completo = (1 << len(lab.tesoros)) - 1
-            meta = (~bloqueado & ~nuevo_tesoro & (nueva == self.salida)
-                    & (g == completo))
-            recompensa = np.where(nuevo_tesoro, pen["tesoro"],
-                                  np.where(meta, pen["salida"], recompensa))
+            bit = np.maximum(self.bit_tesoro[nueva], 0)
+            nuevo = ~bloqueado & (self.bit_tesoro[nueva] >= 0) & (((avance >> bit) & 1) == 0)
+            avance_nuevo = np.where(nuevo, avance | (1 << bit), avance)
+            todos = avance == (1 << len(lab.tesoros)) - 1
+            meta = (~bloqueado & ~nuevo & (nueva == self.salida)
+                    & (todos or not lab.tesoro_obligatorio))
+            recompensa = np.where(nuevo, r["tesoro"],
+                                  np.where(meta, r["salida"], recompensa))
             terminal |= meta
         else:
-            limpia = ~bloqueado & (nueva == self.objetivo[progreso])
-            progreso_nuevo = g + limpia
-            tesoro = self.bit_tesoro[nueva] >= 0
-            recompensa = recompensa + limpia * (
-                pen["limpiar"] + tesoro * pen["tesoro"])
+            total = len(lab.objetivos)
+            limpia = ~bloqueado & (nueva == self.objetivo[avance]) & (avance < total)
+            avance_nuevo = avance + limpia
+            premio = r["objetivo"] + r["tesoro"] * (self.bit_tesoro[nueva] >= 0)
+            guia = self.distancia[avance][posicion] - self.distancia[avance][nueva]
+            recompensa += np.where(limpia, premio, guia)
 
+        componentes = [np.broadcast_to(avance_nuevo, nueva.shape), nueva]
         if lab.usa_bateria:
-            bateria_nueva = np.where(self.recarga[nueva],
-                                     lab.capacidad_bateria, bateria - 1)
-        if lab.usa_enemigo and len(self.ruta):
-            fase_nueva = (fase + 1) % len(self.ruta)
-            choque = ((nueva == self.ruta[fase_nueva])
-                      | ((nueva == self.ruta[fase])
-                         & (posicion == self.ruta[fase_nueva])))
-            recompensa = recompensa + choque * pen["enemigo"]
-            terminal |= choque
-        elif lab.usa_enemigo:
-            fase_nueva = np.zeros_like(fase)
+            bateria = ejes[1][:, None]
+            bateria_nueva = np.where(self.recarga[nueva], lab.capacidad_bateria,
+                                     bateria - 1)
+            componentes.append(np.maximum(bateria_nueva, 0))
+        if lab.usa_enemigo:
+            fase = ejes[-1][:, None]
+            if len(self.ruta):
+                fase_nueva = (fase + 1) % len(self.ruta)
+                choque = ((nueva == self.ruta[fase_nueva])
+                          | ((nueva == self.ruta[fase]) & (posicion == self.ruta[fase_nueva])))
+                recompensa += choque * r["enemigo"]
+                terminal |= choque
+            else:
+                fase_nueva = fase
+            componentes.append(np.broadcast_to(fase_nueva, nueva.shape))
         if lab.objetivo == "limpieza":
-            llega = (~terminal & (nueva == self.salida)
-                     & (progreso_nuevo == len(self.objetivo) - 1))
-            recompensa = recompensa + llega * pen["salida"]
+            llega = ~terminal & (nueva == self.salida) & (avance_nuevo == len(lab.objetivos))
+            recompensa += llega * r["salida"]
             terminal |= llega
         if lab.usa_bateria:
             agotada = ~terminal & (bateria_nueva <= 0)
-            recompensa = recompensa + agotada * pen["bateria"]
+            recompensa += agotada * r["bateria"]
             terminal |= agotada
-
-        componentes = [np.broadcast_to(progreso_nuevo, nueva.shape),
-                       nueva]
-        if lab.usa_bateria:
-            componentes.append(np.maximum(bateria_nueva, 0))
-        if lab.usa_enemigo:
-            componentes.append(np.broadcast_to(fase_nueva, nueva.shape))
         siguiente = np.ravel_multi_index(componentes, self.dimensiones)
         return siguiente, recompensa, terminal
 
 
-def entrenar_bellman(laberinto, gamma=.95, tolerancia=1e-4,
-                     maximo_iteraciones=20_000, informar_progreso=None,
-                     **_ignorados):
-    """Iteración de valores: V(s) ← maxₐ [r(s,a) + γ V(s')], V(terminal) = 0.
-
-    El progreso (tesoros o casillas limpias) nunca disminuye, así que se
-    resuelve cada capa de progreso desde la última: los estados s' de una
-    capa posterior ya tienen su valor definitivo.
-    """
+def entrenar_bellman(laberinto, gamma=.99, tolerancia=1e-4, maximo_barridos=20_000,
+                     informar_progreso=None, **_hiperparametros_de_q):
+    # iteración de valores: v(s) ← maxₐ [r(s,a) + γ v(s')], con v(terminal) = 0
     modelo = _Modelo(laberinto)
-    total = modelo.capas * modelo.tamano_capa
-    if total > MAXIMO_ESTADOS_BELLMAN:
+    capas = modelo.dimensiones[0]
+    tamano = int(np.prod(modelo.dimensiones[1:]))
+    if capas * tamano > MAXIMO_ESTADOS_BELLMAN:
         raise ValueError(
-            f"{total:,} estados: demasiados para la iteración de valores. "
-            "Reduce el tablero, la batería o el bucle del enemigo.")
-    valores = np.zeros(total, dtype=np.float64)
-    politica = np.zeros(total, dtype=np.int8)
-    iteraciones = 0
-    for numero, progreso in enumerate(range(modelo.capas - 1, -1, -1)):
-        inicio = progreso * modelo.tamano_capa
-        capa = slice(inicio, inicio + modelo.tamano_capa)
-        siguiente, recompensa, terminal = modelo.capa(progreso)
-        for _ in range(maximo_iteraciones):
-            iteraciones += 1
-            futuro = np.where(terminal, 0.0, valores[siguiente])
-            q = recompensa + gamma * futuro
+            f"{capas * tamano:,} estados: demasiados para la iteración de valores. "
+            "Reduce el tablero, la batería o la patrulla del enemigo.")
+    valores = np.zeros(capas * tamano)
+    politica = np.zeros(capas * tamano, dtype=np.int8)
+    barridos = 0
+    # el avance nunca baja: se resuelve desde la última capa, cuyos sucesores ya son definitivos
+    for numero, avance in enumerate(range(capas - 1, -1, -1)):
+        capa = slice(avance * tamano, (avance + 1) * tamano)
+        siguiente, recompensa, terminal = modelo.capa(avance)
+        for _ in range(maximo_barridos):
+            barridos += 1
+            q = recompensa + gamma * np.where(terminal, 0.0, valores[siguiente])
             nuevos = q.max(axis=1)
-            cambio = np.max(np.abs(nuevos - valores[capa]))
+            cambio = np.abs(nuevos - valores[capa]).max()
             valores[capa] = nuevos
             if cambio < tolerancia:
                 break
         politica[capa] = q.argmax(axis=1)
         if informar_progreso:
-            informar_progreso((numero + 1) * 95 // modelo.capas)
-    agente = AgenteBellman(modelo.dimensiones, valores, politica, iteraciones)
-    agente.total_estados = total
+            informar_progreso((numero + 1) * 95 // capas)
+    agente = AgenteBellman(modelo.dimensiones, politica, barridos)
     agente.evaluacion = evaluar_politica(laberinto, agente)
-    laberinto.reiniciar()
-    if informar_progreso:
-        informar_progreso(100)
     return agente
-
-
-# --------------------------------------------------------------------------
-# Evaluación
-# --------------------------------------------------------------------------
-
-def _limite_pasos(laberinto):
-    return max(laberinto.filas * laberinto.columnas * 4,
-               laberinto.capacidad_bateria * 3,
-               len(laberinto.orden_limpieza) * 6)
-
-
-def limite_ejecucion(laberinto):
-    return max(500, len(laberinto.orden_limpieza) * 10)
-
-
-def evaluar_politica(laberinto, agente):
-    """Recorre la política greedy (ε = 0, sin aprender) y resume el resultado."""
-    estado = laberinto.reiniciar()
-    limite = limite_ejecucion(laberinto)
-    pasos = 0
-    while not laberinto.terminado and pasos < limite:
-        estado, _, _ = laberinto.mover(
-            agente.elegir_accion(estado, explorar=False))
-        pasos += 1
-    resultado = laberinto.resultado, pasos, laberinto.puntuacion
-    laberinto.reiniciar()
-    return resultado

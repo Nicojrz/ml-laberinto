@@ -10,7 +10,8 @@ Aplicación gráfica en Python que compara dos agentes de aprendizaje por refuer
 - Cuatro modos: limpieza, batería, batería con enemigo cíclico y laberinto
   (tesoro → meta).
 - Batería de `filas + columnas` movimientos; inicio y fin son recargas.
-- Longitud exacta del bucle de patrulla configurable.
+- Patrulla del enemigo al azar o trazada a mano como circuito.
+- Tesoro obligatorio u opcional en el modo laberinto.
 - Penalizaciones configurables y visibles durante la simulación.
 - Ejecución visual del recorrido y registro de movimientos.
 - Importación de cuadrículas desde archivos `.txt` o `.csv`.
@@ -38,7 +39,8 @@ python main.py
 
 ## Uso
 
-1. Elige uno de los cuatro modos y el método (botón **Método**).
+1. Elige uno de los cuatro modos: carga sus valores iniciales y genera un
+   tablero. Elige el método con el botón **Método**.
 2. Ajusta las dimensiones, los elementos y las penalizaciones.
 3. Pulsa **Generar**, o carga una cuadrícula mediante **Cargar archivo**.
 4. Selecciona **Entrenar**: Bellman resuelve el modelo; la Tabla Q juega
@@ -49,38 +51,59 @@ Los obstáculos bloquean el paso, el lodo aplica penalizaciones y los tesoros pr
 
 ### Modos
 
-- **Limpieza:** limpia todas las casillas transitables en un orden fijo
-  (recorrido en profundidad desde el inicio; la siguiente casilla se marca en
-  el tablero) y sólo entonces termina en la salida. Cada casilla limpiada da
-  +10.
-- **Batería:** incorpora la carga al estado. Cada acción consume una
-  unidad y pisar el inicio o el fin restaura la capacidad `filas + columnas`.
-- **Enemigo:** añade al estado la fase de una patrulla cíclica. El parámetro
-  **Longitud bucle** fija cuántas posiciones tiene su recorrido. Sólo se
-  aceptan patrullas que no dejan casillas imposibles de limpiar.
-- **Laberinto:** recoger los tesoros y luego llegar a la meta.
+| Modo | Atajos | Lodo | Tesoros | Episodios (Tabla Q) |
+|---|---|---|---|---|
+| Limpieza | 80 % | 0 | 0 | 2 500 |
+| Batería | 80 % | 0 | 0 | 10 000 |
+| Enemigo | 80 % | 0 | 0 | 20 000 |
+| Laberinto | 10 % | 20 | 2 | 2 500 |
+
+- **Limpieza:** recorre una lista fija de objetivos (todas las casillas, en
+  profundidad desde el inicio) y termina en la salida. El objetivo actual se
+  marca en naranja. Alcanzarlo da +10 y cada paso que acerca o aleja de él
+  da +1 o −1.
+- **Batería:** cada acción consume una unidad y pisar el inicio o el fin
+  restaura la capacidad `filas + columnas`. La lista de objetivos incluye
+  paradas de recarga, planificadas con una pequeña reserva de batería.
+- **Enemigo:** el enemigo recorre una patrulla. Por defecto es al azar
+  (**Patrulla azar** fija su largo, de ida y vuelta); con **Trazar circuito**
+  se eligen casillas contiguas con clics: hacer clic en la primera cierra el
+  circuito, en la última la quita, y **Terminar circuito** deja uno abierto
+  (de ida y vuelta). Las paradas de recarga reservan batería para esperar al
+  enemigo.
+- **Laberinto:** recoger los tesoros y llegar a la meta. El botón
+  **Tesoro** alterna entre obligatorio (la meta solo termina con todos) y
+  opcional.
 
 ### Estado
 
 Ambos métodos usan el mismo estado, con la información necesaria para decidir:
-`(progreso, posición[, batería][, fase del enemigo])`. El progreso es la
-máscara de tesoros que se poseen (modo laberinto) o cuántas casillas del orden
-de limpieza van limpias. Guardar *qué* casillas están limpias necesitaría 2^N
-estados; con el orden fijo basta con un número.
+`(avance, posición[, batería][, fase del enemigo])`. El avance es la máscara
+de tesoros que se poseen (modo laberinto) o cuántos objetivos de la lista van
+cumplidos. Guardar *qué* casillas están limpias necesitaría 2^N estados; con
+la lista fija basta con un número.
 
 ### Métodos
 
 - **Bellman (iteración de valores):** usa el modelo del entorno y repite
-  `V(s) ← maxₐ [r(s,a) + γ V(s')]` hasta converger. Como el progreso nunca
+  `V(s) ← maxₐ [r(s,a) + γ V(s')]` hasta converger. Como el avance nunca
   disminuye, se resuelve por capas, de la última a la primera. Sólo usa γ.
 - **Tabla Q (Q-Learning):** no conoce el modelo. Tabla Q nueva y en cero
   para cada entorno; política ε-greedy; tras cada acción actualiza sólo
   `Q(s,a) ← Q(s,a) + α [r + γ maxₐ' Q(s',a') − Q(s,a)]` (sin término futuro en
   estados terminales). Los episodios reinician el entorno y conservan la
-  tabla; ε baja linealmente hasta ε mínimo al 80 % de los episodios.
+  tabla; ε baja linealmente hasta ε mínimo a mitad de los episodios.
 
-Ambos se visualizan con ε = 0 y sin actualizar la tabla. Q-Learning resuelve
-los modos laberinto y limpieza; con batería necesita tableros pequeños o
-muchos más episodios, porque la exploración al azar rara vez descubre cuándo
-volver a recargar. Bellman los resuelve todos mientras el espacio de estados
-quepa en memoria (hasta 30 millones de estados).
+Ambos se visualizan con ε = 0 y sin actualizar la tabla. Bellman resuelve
+cualquier tablero cuyo espacio de estados quepa en memoria (hasta 30 millones
+de estados).
+
+### Por qué la Tabla Q necesita ayuda con la batería
+
+La batería forma parte del estado, así que una sola acción al azar lleva al
+agente a estados (objetivo, casilla, batería) que nunca vio, con todos sus
+valores en cero. Si además la batería está justa, ese desvío la agota antes
+de que el agente llegue a la parte que le falta aprender. Las paradas de
+recarga en la lista de objetivos, la reserva de batería, la guía de
+distancia (±1) y ε = 0 en la segunda mitad del entrenamiento evitan ese
+bloqueo.

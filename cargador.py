@@ -1,10 +1,11 @@
-"""Lectura de cuadrículas ASCII y asignación interactiva de símbolos."""
+# lectura de cuadrículas de texto y asignación interactiva de símbolos
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
 
+# significados posibles de un símbolo y sugerencias por defecto
 TIPOS = ("inicio", "fin", "obstaculo", "lodo", "tesoro", "libre")
 PREDETERMINADOS = {
     "A": "inicio", "I": "inicio", "S": "inicio",
@@ -16,6 +17,7 @@ PREDETERMINADOS = {
 
 
 def _tokenizar(linea):
+    # separa una línea en símbolos de un carácter (por comas, espacios o letra a letra)
     linea = linea.strip()
     if not linea:
         return None
@@ -29,7 +31,7 @@ def _tokenizar(linea):
 
 
 def extraer_cuadricula(texto):
-    """Encuentra el bloque rectangular más grande de símbolos en un texto."""
+    # busca el bloque rectangular de símbolos más grande del texto
     grupos, actual, ancho = [], [], None
     for linea in texto.splitlines() + [""]:
         tokens = _tokenizar(linea)
@@ -49,15 +51,12 @@ def extraer_cuadricula(texto):
     return cuadricula
 
 
+# en los mapas con paredes la t significa tesoro
 PREDETERMINADOS_PAREDES = dict(PREDETERMINADOS, T="tesoro")
 
 
 def extraer_con_paredes(texto):
-    """Lee mapas dibujados con +---+ y | : devuelve casillas y paredes.
-
-    Cada casilla ocupa 4 caracteres; las líneas de + marcan paredes
-    horizontales y los | entre casillas marcan paredes verticales.
-    """
+    # lee mapas dibujados con +---+ y |; cada casilla ocupa 4 caracteres
     lineas = [linea.rstrip() for linea in texto.splitlines()]
     inicio = next((i for i, linea in enumerate(lineas)
                    if re.fullmatch(r"\+(?:(?:---| {3})\+)+", linea)), None)
@@ -78,6 +77,7 @@ def extraer_con_paredes(texto):
     bloque = [linea.ljust(ancho) for linea in bloque]
     cuadricula, paredes = [], []
     for fila in range(filas):
+        # las líneas impares tienen las casillas y las | verticales
         linea = bloque[2 * fila + 1]
         renglon = []
         for columna in range(columnas):
@@ -87,6 +87,7 @@ def extraer_con_paredes(texto):
                 paredes.append([[fila, columna], [fila, columna + 1]])
         cuadricula.append(renglon)
         if fila + 1 < filas:
+            # las líneas pares tienen las paredes horizontales (---)
             debajo = bloque[2 * fila + 2]
             for columna in range(columnas):
                 if "-" in debajo[4 * columna + 1:4 * columna + 4]:
@@ -94,9 +95,10 @@ def extraer_con_paredes(texto):
     return cuadricula, paredes
 
 
-# Recompensas por defecto del formato con paredes (una por acción).
+# recompensas por defecto del formato con paredes (una por acción)
 RECOMPENSAS_MAPA = {"paso": -1, "lodo": -3, "obstaculo": -5,
                     "tesoro": 10, "salida": 0}
+# frases de la leyenda de donde se leen las recompensas
 _PATRONES_RECOMPENSA = {
     "paso": r"casilla normal\s*([+-]?\d+)",
     "lodo": r"lodo\s*([+-]?\d+)",
@@ -107,7 +109,7 @@ _PATRONES_RECOMPENSA = {
 
 
 def extraer_recompensas(texto):
-    """Lee las recompensas descritas en la leyenda del mapa, si existen."""
+    # lee las recompensas descritas en la leyenda del mapa, si existen
     recompensas = dict(RECOMPENSAS_MAPA)
     minusculas = texto.lower()
     for clave, patron in _PATRONES_RECOMPENSA.items():
@@ -118,11 +120,7 @@ def extraer_recompensas(texto):
 
 
 def leer_laberinto(ruta):
-    """Devuelve (cuadricula, paredes, recompensas).
-
-    En cuadrículas simples paredes es [] y recompensas es None (se usan las
-    reglas de limpieza de la app).
-    """
+    # devuelve (cuadrícula, paredes, recompensas); un mapa simple no trae paredes ni recompensas
     texto = _leer_texto(ruta)
     resultado = extraer_con_paredes(texto)
     if resultado is not None:
@@ -131,6 +129,7 @@ def leer_laberinto(ruta):
 
 
 def _leer_texto(ruta):
+    # solo texto: el ocr de una imagen podría alterar las casillas
     extension = Path(ruta).suffix.lower()
     if extension not in (".txt", ".csv"):
         raise ValueError(
@@ -139,18 +138,8 @@ def _leer_texto(ruta):
     return Path(ruta).read_text(encoding="utf-8-sig")
 
 
-def leer_cuadricula(ruta):
-    extension = Path(ruta).suffix.lower()
-    if extension not in (".txt", ".csv"):
-        raise ValueError(
-            "Guarda la cuadrícula de la imagen como texto (.txt o .csv); "
-            "las capturas no se importan porque el OCR puede alterar las celdas.")
-    texto = Path(ruta).read_text(encoding="utf-8-sig")
-    return extraer_cuadricula(texto)
-
-
 def seleccionar_y_configurar():
-    """Ejecuta los diálogos fuera del proceso de SDL para evitar conflictos."""
+    # abre los diálogos en otro proceso para no chocar con la ventana de pygame
     proceso = subprocess.run(
         [sys.executable, str(Path(__file__).resolve()), "--dialogo"],
         capture_output=True, text=True)
@@ -171,7 +160,7 @@ def seleccionar_y_configurar():
 
 
 def _seleccionar_y_configurar_tk():
-    """Diálogo ejecutado únicamente por el proceso auxiliar."""
+    # diálogo de tkinter que solo corre en el proceso auxiliar
     import tkinter as tk
     from tkinter import filedialog, messagebox, simpledialog
 
@@ -190,6 +179,7 @@ def _seleccionar_y_configurar_tk():
         simbolos = sorted({simbolo for fila in cuadricula for simbolo in fila})
         mapeo = {}
         opciones = ", ".join(TIPOS)
+        # pregunta el significado de cada símbolo, con una sugerencia
         for simbolo in simbolos:
             sugerencia = sugeridos.get(simbolo, "libre")
             while True:
@@ -212,6 +202,7 @@ def _seleccionar_y_configurar_tk():
 
 
 def _ejecutar_dialogo():
+    # el proceso auxiliar devuelve el resultado como json por la salida estándar
     try:
         resultado = _seleccionar_y_configurar_tk()
         if resultado is None:
