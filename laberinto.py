@@ -33,7 +33,7 @@ class Tablero:
         self.inicio, self.salida = tuple(inicio), tuple(salida)
         if self.inicio == self.salida:
             raise ValueError("El inicio y el fin deben ser diferentes.")
-        if not self._dentro(self.inicio) or not self._dentro(self.salida):
+        if not self.dentro(self.inicio) or not self.dentro(self.salida):
             raise ValueError("El inicio o el fin están fuera del tablero.")
         self.recompensas = {**self.RECOMPENSAS, **(recompensas or {})}
         self.paredes, self.obstaculos, self.lodo = set(), set(), set()
@@ -52,12 +52,12 @@ class Tablero:
         # número de la casilla en orden fila mayor
         return casilla[0] * self.columnas + casilla[1]
 
-    def _dentro(self, casilla):
+    def dentro(self, casilla):
         return 0 <= casilla[0] < self.filas and 0 <= casilla[1] < self.columnas
 
     def transitable(self, origen, destino):
         # se puede pasar si el destino existe, no es obstáculo y no hay pared
-        return (self._dentro(destino) and destino not in self.obstaculos
+        return (self.dentro(destino) and destino not in self.obstaculos
                 and arista(origen, destino) not in self.paredes)
 
     def vecinos(self, casilla):
@@ -180,15 +180,16 @@ class Laberinto(Tablero):
         return {"recompensas": self.recompensas, "tesoro_obligatorio": self.tesoro_obligatorio,
                 "enemigo": self.usa_enemigo, "pasos_enemigo": self.pasos_enemigo}
 
-    def rehacer(self, **cambios):
-        # mismo tablero con otras reglas; la patrulla se conserva si el enemigo no cambió
+    def rehacer(self, ruta_enemigo=None, **cambios):
+        # mismo tablero con otras reglas; sin ruta nueva, la patrulla se conserva si el
+        # enemigo no cambió y si no se genera otra al azar
         reglas = {**self.reglas, **cambios}
-        misma_patrulla = (reglas["enemigo"], reglas["pasos_enemigo"]) == (
-            self.usa_enemigo, self.pasos_enemigo)
+        if ruta_enemigo is None and (reglas["enemigo"], reglas["pasos_enemigo"]) == (
+                self.usa_enemigo, self.pasos_enemigo):
+            ruta_enemigo = self.ruta_enemigo
         return Laberinto(self.distribucion, filas=self.filas, columnas=self.columnas,
                          inicio=self.inicio, salida=self.salida,
-                         ruta_enemigo=self.ruta_enemigo if misma_patrulla else None,
-                         **reglas)
+                         ruta_enemigo=ruta_enemigo, **reglas)
 
     def clonar(self):
         # copia idéntica (misma patrulla) para entrenar sin mover el tablero visible
@@ -220,7 +221,7 @@ class Laberinto(Tablero):
         while pila:
             actual = pila[-1]
             vecinos = [(actual[0] + df, actual[1] + dc) for df, dc in ACCIONES]
-            vecinos = [v for v in vecinos if self._dentro(v) and v not in visitadas]
+            vecinos = [v for v in vecinos if self.dentro(v) and v not in visitadas]
             if not vecinos:
                 pila.pop()
                 continue
@@ -241,7 +242,7 @@ class Laberinto(Tablero):
         self.lodo = set(lodo) - reservadas
         self.obstaculos = set(obstaculos) - reservadas
         ocupadas = set(self.tesoros) | self.lodo | self.obstaculos
-        if any(not self._dentro(casilla) for casilla in ocupadas):
+        if any(not self.dentro(casilla) for casilla in ocupadas):
             raise ValueError("La distribución contiene casillas fuera de rango.")
         if len(ocupadas) != len(self.tesoros) + len(self.lodo) + len(self.obstaculos):
             raise ValueError("Una casilla no puede tener dos significados.")
@@ -298,6 +299,30 @@ class Laberinto(Tablero):
 
         extender([inicio])
         return mejor + mejor[-2:0:-1]
+
+    def error_en_ruta(self, celdas):
+        # motivo por el que las casillas no sirven como ruta del enemigo (None si sirven)
+        if not celdas:
+            return "La ruta está vacía."
+        alcanzables = self.distancias(self.inicio)
+        if any(c in (self.inicio, self.salida) or c not in alcanzables for c in celdas):
+            return "El enemigo no puede pisar el inicio, el fin ni obstáculos."
+        if len(set(celdas)) != len(celdas):
+            return "Una casilla no puede repetirse en la ruta."
+        if any(b not in self.vecinos(a) for a, b in zip(celdas, celdas[1:])):
+            return "Las casillas deben ser contiguas (sin pared en medio)."
+        return None
+
+    def ruta_desde_celdas(self, celdas, cerrada=False):
+        # la primera casilla es donde empieza el enemigo; una ruta cerrada se recorre en
+        # circuito y una abierta de ida y vuelta (una sola casilla: enemigo quieto)
+        error = self.error_en_ruta(celdas)
+        if error is None and cerrada and (
+                len(celdas) < 3 or celdas[0] not in self.vecinos(celdas[-1])):
+            error = "Para cerrar el circuito la primera casilla debe ser vecina de la última."
+        if error:
+            raise ValueError(error)
+        return list(celdas) if cerrada else list(celdas) + list(celdas[-2:0:-1])
 
     def patrulla_segura(self, ruta):
         # ¿desde el inicio se alcanza cada tesoro y luego la meta sin chocar con el enemigo?

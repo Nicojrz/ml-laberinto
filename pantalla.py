@@ -65,6 +65,19 @@ RESULTADOS = {"salida": "Salida alcanzada", "bateria": "Batería agotada",
               None: "Límite de movimientos alcanzado"}
 
 
+def es_circuito(ruta):
+    # una ruta de ida y vuelta repite al volver la segunda casilla al final
+    return len(ruta) > 2 and ruta[1] != ruta[-1]
+
+
+def describir_ruta(ruta):
+    if len(ruta) == 1:
+        return "quieto"
+    if es_circuito(ruta):
+        return f"circuito de {len(ruta)} casillas"
+    return f"ida y vuelta por {len(ruta) // 2 + 1} casillas"
+
+
 def escribir(superficie, fuentes, tipo, mensaje, color, centro=None, posicion=None):
     imagen = fuentes[tipo].render(mensaje, True, color)
     superficie.blit(imagen, imagen.get_rect(center=centro) if centro else posicion)
@@ -89,6 +102,8 @@ class PantallaJuego:
         self.velocidad = 1
         self.parametros = {nombre: valor for nombre, (_, valor) in PARAMETROS.items()}
         self.campo_activo, self.reemplazar_entrada = None, False
+        # casillas de la ruta del enemigo mientras se eligen con clics
+        self.trazando = None
         self._refrescar_entradas()
         self._crear_botones()
         self._generar()
@@ -100,6 +115,8 @@ class PantallaJuego:
             "entrenar": (pygame.Rect(1070, 500, 140, 36), "Entrenar"),
             "ejecutar": (pygame.Rect(770, 546, 140, 36), "Ejecutar"),
             "reiniciar": (pygame.Rect(920, 546, 140, 36), "Reiniciar"),
+            # su texto depende de si se está trazando la ruta
+            "ruta": (pygame.Rect(770, 456, 215, 30), ""),
         }
         self.botones_modo = {modo: pygame.Rect(770 + i * 225, 72, 215, 34)
                              for i, modo in enumerate(MODOS)}
@@ -129,6 +146,8 @@ class PantallaJuego:
     # ---------- eventos ----------
 
     def _habilitado(self, nombre):
+        if nombre == "ruta" and not (self.modo == "laberinto" and self.opciones["enemigo"]):
+            return False
         fases = {
             "generar": range(5), "cargar": range(5),
             "entrenar": (self.INICIAL, self.FINALIZADO),
@@ -148,7 +167,7 @@ class PantallaJuego:
         acciones = {
             "generar": self._generar, "cargar": self._cargar,
             "entrenar": self._iniciar_entrenamiento, "ejecutar": self._ejecutar,
-            "reiniciar": self._reiniciar,
+            "reiniciar": self._reiniciar, "ruta": self._accion_ruta,
         }
         clic = evento.pos
         for nombre, (rectangulo, _) in self.botones.items():
@@ -172,6 +191,8 @@ class PantallaJuego:
                 if rectangulo.collidepoint(clic):
                     paso = self.PASOS_PARAMETRO.get(nombre, 1)
                     return self._fijar_parametro(nombre, self.parametros[nombre] + cambio * paso)
+        if self.trazando is not None:
+            self._clic_en_tablero(clic)
 
     def _procesar_tecla(self, evento):
         nombre = self.campo_activo
@@ -276,7 +297,7 @@ class PantallaJuego:
         except ValueError as error:
             self.mensaje = str(error)
             return False
-        self.entorno = entorno
+        self.entorno, self.trazando = entorno, None
         if self.modo == "laberinto":
             # los campos reflejan el tablero (importa en un mapa cargado)
             self.parametros.update(
@@ -356,6 +377,54 @@ class PantallaJuego:
             self._refrescar_entradas()
             self._aplicar_reglas(f"{etiqueta(valor)}; pulsa Entrenar.")
 
+    # ---------- ruta del enemigo elegida con clics ----------
+
+    def _accion_ruta(self):
+        if self.trazando is not None:
+            return self._terminar_ruta()
+        self._aceptar_nuevo_entorno(
+            "Haz clic en la casilla donde empieza el enemigo y luego en casillas "
+            "contiguas de su ruta.")
+        self.trazando = []
+
+    def _clic_en_tablero(self, punto):
+        casilla = ((punto[1] - self.origen_y) // self.lado,
+                   (punto[0] - self.origen_x) // self.lado)
+        if not self.entorno.dentro(casilla):
+            return
+        trazo = self.trazando
+        if trazo and casilla == trazo[-1]:
+            trazo.pop()
+        elif len(trazo) > 2 and casilla == trazo[0]:
+            return self._terminar_ruta(cerrada=True)
+        else:
+            error = self.entorno.error_en_ruta(trazo + [casilla])
+            if error:
+                self.mensaje = error
+                return
+            trazo.append(casilla)
+        self.mensaje = (f"Ruta: {len(trazo)} casillas. Clic en la última la quita y en "
+                        "la primera cierra el circuito.")
+
+    def _terminar_ruta(self, cerrada=False):
+        # ruta abierta: ida y vuelta; si no es válida se sigue trazando
+        celdas = self.trazando
+        if not celdas:
+            self.trazando = None
+            self.mensaje = "Ruta vacía: se mantiene la patrulla anterior."
+            return
+        try:
+            ruta = self.entorno.ruta_desde_celdas(celdas, cerrada)
+        except ValueError as error:
+            self.mensaje = str(error)
+            return
+        fila, columna = celdas[0]
+        aviso = ("" if self.entorno.patrulla_segura(ruta)
+                 else " Ojo: impide alcanzar algún tesoro o la meta.")
+        self._construir(lambda: self.entorno.rehacer(ruta_enemigo=ruta, **self._reglas()),
+                        f"Enemigo en fila {fila + 1}, col. {columna + 1}: "
+                        f"{describir_ruta(ruta)}.{aviso}")
+
     # ---------- entrenamiento y ejecución ----------
 
     def _hiperparametros(self):
@@ -368,6 +437,10 @@ class PantallaJuego:
         return hiperparametros
 
     def _iniciar_entrenamiento(self):
+        if self.trazando is not None:
+            self._terminar_ruta()
+            if self.trazando is not None:
+                return
         self._aceptar_nuevo_entorno("Entrenando…")
         self.fase = self.ENTRENANDO
         # se entrena sobre una copia para no mover el agente visible
@@ -518,15 +591,20 @@ class PantallaJuego:
             self._marco(entorno.casilla_objetivo, RASTRO, max(2, lado // 10))
 
     def _dibujar_patrulla(self):
-        # línea roja con la ruta que patrulla el enemigo (ida y vuelta)
-        ruta = self.entorno.ruta_enemigo
+        # línea roja con la ruta del enemigo (o la que se está trazando)
+        trazando = self.trazando is not None
+        ruta = self.trazando if trazando else self.entorno.ruta_enemigo
         if not ruta:
             return
         puntos = [self._centro(c) for c in ruta]
         if len(puntos) > 1:
-            pygame.draw.lines(self.ventana, ENEMIGO, False, puntos, 1)
+            pygame.draw.lines(self.ventana, ENEMIGO, not trazando and es_circuito(ruta),
+                              puntos, 2 if trazando else 1)
         for punto in puntos:
             pygame.draw.circle(self.ventana, ENEMIGO, punto, max(2, self.lado // 14))
+        if trazando:
+            # la primera casilla es donde empieza el enemigo
+            self._marco(ruta[0], ENEMIGO, max(3, self.lado // 8))
 
     def _dibujar_agentes(self):
         cx, cy = self._centro(self.entorno.posicion)
@@ -537,7 +615,7 @@ class PantallaJuego:
         pygame.draw.polygon(self.ventana, TEXTO, ((cx - punta // 2, cy - punta),
                                                   (cx + punta, cy),
                                                   (cx - punta // 2, cy + punta)))
-        if self.entorno.posicion_enemigo is not None:
+        if self.entorno.posicion_enemigo is not None and self.trazando is None:
             ex, ey = self._centro(self.entorno.posicion_enemigo)
             r = max(6, min(17, self.lado // 3))
             pygame.draw.circle(self.ventana, ENEMIGO, (ex, ey), r, 2)
@@ -571,7 +649,7 @@ class PantallaJuego:
                     f"batería {r['bateria']}"]
         regla = "obligatorio" if entorno.tesoro_obligatorio else "opcional"
         ruta = entorno.ruta_enemigo
-        enemigo = (f"patrulla de {len(ruta) // 2 or 1} pasos (ida y vuelta)" if ruta
+        enemigo = (describir_ruta(ruta) if ruta
                    else "sin patrulla" if entorno.usa_enemigo else "no")
         return [metodo,
                 f"Tesoros {len(entorno.tesoros_recogidos)}/{len(entorno.tesoros)} ({regla}) "
@@ -612,6 +690,11 @@ class PantallaJuego:
         for factor, rectangulo in self.botones_velocidad.items():
             self._boton(rectangulo, f"×{factor:g}", seleccionado=factor == self.velocidad)
         for nombre, (rectangulo, etiqueta) in self.botones.items():
+            if nombre == "ruta":
+                if self.modo != "laberinto":
+                    continue
+                etiqueta = ("Terminar ruta" if self.trazando is not None
+                            else "Elegir ruta del enemigo")
             self._boton(rectangulo, etiqueta, self._habilitado(nombre))
 
         escribir(ventana, fuentes, "pequena", "Parámetros activos", SECUNDARIO,

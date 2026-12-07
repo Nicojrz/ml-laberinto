@@ -15,14 +15,25 @@ cada uno resuelto con su propio método:
 
 ## Instalación y ejecución
 
+En macOS o Linux basta un comando:
+
+```bash
+./ejecutar.sh
+```
+
+La primera vez crea el entorno virtual `.venv` e instala las dependencias; si
+el entorno existe pero está roto (por ejemplo, porque se desinstaló el Python
+con el que se creó), lo rehace. Las siguientes veces abre la aplicación
+directamente.
+
+A mano (también en Windows, activando con `.venv\Scripts\activate`):
+
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 python main.py
 ```
-
-En Windows, activa el entorno con `.venv\Scripts\activate`.
 
 ## Uso
 
@@ -38,8 +49,15 @@ En Windows, activa el entorno con `.venv\Scripts\activate`.
   episodio cuando se tienen todos los tesoros.
 - **Enemigo: sí / no**: el enemigo recorre de ida y vuelta una ruta generada al
   azar (largo = campo **Patrulla**), dibujada en rojo. Se descartan las rutas
-  que impiden alcanzar algún tesoro o la meta. Cambiar la patrulla, las
-  penalizaciones o las opciones conserva el mismo tablero.
+  que impiden alcanzar algún tesoro o la meta.
+- **Elegir ruta del enemigo** (con el enemigo activo): el primer clic en el
+  tablero fija dónde empieza el enemigo y los siguientes, en casillas contiguas
+  sin pared en medio, trazan su ruta. Clic en la última casilla la quita; clic
+  en la primera cierra un circuito. **Terminar ruta** deja una ruta de ida y
+  vuelta (con una sola casilla el enemigo se queda quieto). No puede pisar el
+  inicio, el fin ni obstáculos, y se avisa si la ruta impide ganar.
+- Cambiar las penalizaciones o las opciones conserva el mismo tablero y la
+  misma ruta del enemigo; cambiar **Patrulla** genera otra ruta al azar.
 - Estado: `(tesoros que se poseen, posición[, fase del enemigo])`.
 - Iteración de valores: `V(s) ← maxₐ [r(s,a) + γ V(s')]` hasta converger. Como
   los tesoros nunca se pierden, se resuelve por capas, de la última a la
@@ -66,6 +84,7 @@ Ambos agentes se visualizan con ε = 0 y sin actualizar la tabla.
 
 | Archivo | Contenido |
 |---|---|
+| `ejecutar.sh` | Prepara el entorno y abre la aplicación. |
 | `main.py` | Punto de entrada y bucle de Pygame. |
 | `pantalla.py` | Interfaz: modos, parámetros, entrenamiento y dibujo. |
 | `laberinto.py` | `Tablero` (base común) y `Laberinto`. |
