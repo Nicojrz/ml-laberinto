@@ -69,16 +69,49 @@ python main.py
   lodo. El inicio y la salida son estaciones de recarga.
 - Batería de `filas + columnas` movimientos; cada acción gasta una unidad y
   pisar una recarga la llena. Agotarla termina el episodio con penalización.
-- El robot sigue una lista fija de casillas (las más cercanas primero, con
-  paradas de recarga intercaladas). Alcanzar la siguiente da +10, cada paso que
-  acerca o aleja de ella da +1 o −1, y llegar a la salida con todo limpio +100.
+- El robot sigue una lista de casillas con paradas de recarga intercaladas.
+  El **orden se sortea** al generar el tablero: cada casilla siguiente se elige
+  al azar entre las pendientes que están a lo sumo a **Azar** pasos más que la
+  más cercana (0 = solo se sortean los empates; 20 = orden casi totalmente
+  aleatorio). **Generar** o cambiar **Azar** sortea otro orden; cambiar
+  penalizaciones o hiperparámetros lo conserva.
+- Alcanzar la siguiente casilla da +10, cada paso que acerca o aleja de ella da
+  +1 o −1, y llegar a la salida con todo limpio +100.
 - Estado: `(casillas cumplidas, posición, batería)`.
+- Por qué el orden se sortea por tablero y no en cada episodio: para que el
+  robot eligiera el orden por sí mismo, el estado tendría que decir *qué*
+  casillas están limpias (2⁸¹ estados en 9×9). Con un orden nuevo en cada
+  episodio y estado `(objetivo, posición, batería)`, 5×5 funciona, pero 9×9
+  necesita 126 000 estados y, aun con el triple de episodios, el agente termina
+  en menos de 3 de cada 4 recorridos. Quitar la batería del estado tampoco
+  sirve: el −200 por agotarla se atribuye a la acción equivocada.
 - Q-Learning: tabla en cero, política ε-greedy y
   `Q(s,a) ← Q(s,a) + α [r + γ maxₐ' Q(s',a') − Q(s,a)]`. ε baja linealmente
   hasta ε mínimo a mitad de los episodios. Al cambiar el tamaño se proponen
   2 000, 4 000 u 8 000 episodios.
 
 Ambos agentes se visualizan con ε = 0 y sin actualizar la tabla.
+
+### Ver cómo aprende la Tabla Q
+
+En el modo Robot limpiador, **Ver aprendizaje paso a paso** entrena con el
+robot a la vista. Cada acción se juega en el tablero y el panel explica el
+paso. **Pausar** detiene el aprendizaje para leer, las velocidades ×100 y
+×1000 recorren episodios rápido, y **Completar** termina en segundo plano el
+resto con la misma tabla.
+
+| Punto del enunciado | Dónde se ve |
+|---|---|
+| 2. Tabla Q en cero, un valor por estado y acción; el estado guarda lo necesario | Panel: `s = (avance, casilla, batería)` y «Tabla Q: X de N estados con valor»: empieza en 0. En el tablero, ○ marca las filas aún en cero. |
+| 3. Política ε-greedy | Panel: la acción elegida dice «al azar (probabilidad ε)» o «de mayor Q (greedy)», junto a `Q(s,·)` antes de actualizar. |
+| 4. Actualizar solo la entrada usada; sin valor futuro en estados terminales | Panel: `r`, `max Q(s′,·)` (o «s′ terminal: se omite el valor futuro») y la fórmula `Q(s,a) ← …` con sus números. |
+| 5. Episodios: reiniciar el entorno, conservar la tabla, bajar ε | Panel: «Episodio k/N · ε»; el rastro se borra al empezar cada episodio y las flechas se conservan. Gráfica: ε (azul) baja mientras la recompensa (naranja) sube. |
+| 6. Experimentar con α, γ, ε; tabla nueva por entorno | Al volver a entrenar, la curva anterior queda en gris con sus α, γ y ε para compararlas. Generar, cambiar el tamaño, el azar o las penalizaciones descarta la tabla. |
+| 7. Visualizar con ε = 0 y sin actualizar Q | Al **Ejecutar**, el panel muestra «ε = 0, Q fija» y los `Q(s,·)` del estado actual. |
+
+Las flechas del tablero (botón **Valores Q**) muestran en cada casilla la
+acción de mayor Q para el objetivo actual, con la batería que tendría el robot
+al llegar (o la más cercana que ya tenga valores), y ese valor máximo.
 
 ## Archivos
 

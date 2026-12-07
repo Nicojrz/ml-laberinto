@@ -6,10 +6,11 @@ import time
 
 import pygame
 
-from agente import entrenar_bellman, entrenar_tabla_q
+from agente import EntrenamientoQ, entrenar_bellman
 from cargador import seleccionar_y_configurar
-from laberinto import Laberinto, MAXIMO_LADO, MAXIMO_TESOROS, MINIMO_ATAJOS_ENEMIGO
-from limpiador import Limpiador, TAMANOS
+from laberinto import (ACCIONES, Laberinto, MAXIMO_LADO, MAXIMO_TESOROS,
+                       MINIMO_ATAJOS_ENEMIGO)
+from limpiador import HOLGURA, Limpiador, TAMANOS
 
 # paleta monocromática: el contraste comunica los estados, no el color
 FONDO, LIBRE, PANEL = (9, 9, 9), (17, 17, 17), (13, 13, 13)
@@ -21,17 +22,17 @@ RECARGA, ENEMIGO = (80, 155, 210), (220, 76, 76)
 # cada modo fija su método, los campos que muestra y las opciones que se alternan
 MODOS = {
     "laberinto": {
-        "nombre": "Laberinto", "metodo": "Bellman", "entrenar": entrenar_bellman,
+        "nombre": "Laberinto", "metodo": "Bellman",
         "campos": ("filas", "columnas", "atajos", "lodo", "tesoros", "inicio_fila",
                    "inicio_columna", "fin_fila", "fin_columna", "pen_paso",
                    "pen_obstaculo", "pen_lodo", "pen_enemigo", "mov_enemigo", "gamma"),
         "opciones": ("enemigo", "tesoro_obligatorio"),
     },
     "limpiador": {
-        "nombre": "Robot limpiador", "metodo": "Tabla Q", "entrenar": entrenar_tabla_q,
-        "campos": ("pen_paso", "pen_obstaculo", "pen_bateria", "alfa", "gamma",
+        "nombre": "Robot limpiador", "metodo": "Tabla Q",
+        "campos": ("azar", "pen_paso", "pen_obstaculo", "pen_bateria", "alfa", "gamma",
                    "epsilon", "epsilon_min", "episodios"),
-        "opciones": ("tamano",),
+        "opciones": ("tamano", "ver_q"),
     },
 }
 # opciones de un clic: valores que recorren y texto del botón
@@ -40,7 +41,13 @@ OPCIONES = {
     "tesoro_obligatorio": ((True, False),
                            lambda v: f"Tesoro: {'obligatorio' if v else 'opcional'}"),
     "tamano": (TAMANOS, lambda v: f"Tablero: {v} × {v}"),
+    # flechas con la acción de mayor q en cada casilla (no cambia el entorno)
+    "ver_q": ((True, False), lambda v: f"Valores Q: {'visibles' if v else 'ocultos'}"),
 }
+# botones que solo existen en un modo (comparten lugar en el panel)
+BOTONES_DE_MODO = {"ruta": "laberinto", "ver": "limpiador"}
+# símbolo de cada acción, en el orden de ACCIONES
+FLECHAS = ("↑", "↓", "←", "→")
 # episodios de la tabla q que se proponen para cada tamaño de la sala
 EPISODIOS_TAMANO = {5: 2000, 7: 4000, 9: 8000}
 # nombre del campo: (etiqueta, valor inicial)
@@ -55,11 +62,13 @@ PARAMETROS = {
     # α, γ y ε van en % porque los campos son enteros
     "alfa": ("α (%)", 50), "gamma": ("γ (%)", 99), "epsilon": ("ε inicial (%)", 100),
     "epsilon_min": ("ε mínimo (%)", 0), "episodios": ("Episodios", EPISODIOS_TAMANO[5]),
+    # pasos de más sobre la casilla más cercana entre los que se sortea la siguiente
+    "azar": ("Azar (pasos)", HOLGURA),
 }
 HIPERPARAMETROS = ("alfa", "gamma", "epsilon", "epsilon_min", "episodios")
 # campos que cambian las reglas sin cambiar el tablero
 REGLAS = ("pen_paso", "pen_obstaculo", "pen_lodo", "pen_bateria", "pen_enemigo",
-          "mov_enemigo")
+          "mov_enemigo", "azar")
 RESULTADOS = {"salida": "Salida alcanzada", "bateria": "Batería agotada",
               "enemigo": "El enemigo atrapó al agente",
               None: "Límite de movimientos alcanzado"}
@@ -84,8 +93,11 @@ def escribir(superficie, fuentes, tipo, mensaje, color, centro=None, posicion=No
 
 
 class PantallaJuego:
-    INICIAL, ENTRENANDO, LISTO, EJECUTANDO, FINALIZADO = range(5)
-    VELOCIDADES = (0.5, 1, 2, 5, 10)
+    INICIAL, ENTRENANDO, LISTO, EJECUTANDO, FINALIZADO, APRENDIENDO = range(6)
+    TODAS = tuple(range(6))
+    # a ×100 y ×1000 se juegan muchos pasos por cuadro (para avanzar episodios)
+    VELOCIDADES = (0.5, 1, 2, 5, 10, 100, 1000)
+    MAXIMO_PASOS_CUADRO = 2000
     FILAS_CONTROLES = 8
     PASOS_PARAMETRO = {"episodios": 500}
     # segundos por movimiento a velocidad ×1
@@ -104,6 +116,8 @@ class PantallaJuego:
         self.campo_activo, self.reemplazar_entrada = None, False
         # casillas de la ruta del enemigo mientras se eligen con clics
         self.trazando = None
+        # q-learning en curso o terminado (tabla y curvas) y la curva del anterior
+        self.entrenamiento, self.curva_anterior, self.pausado = None, None, False
         self._refrescar_entradas()
         self._crear_botones()
         self._generar()
@@ -115,12 +129,13 @@ class PantallaJuego:
             "entrenar": (pygame.Rect(1070, 500, 140, 36), "Entrenar"),
             "ejecutar": (pygame.Rect(770, 546, 140, 36), "Ejecutar"),
             "reiniciar": (pygame.Rect(920, 546, 140, 36), "Reiniciar"),
-            # su texto depende de si se está trazando la ruta
+            # sus textos dependen de la fase (ver _etiqueta)
             "ruta": (pygame.Rect(770, 456, 215, 30), ""),
+            "ver": (pygame.Rect(770, 456, 215, 30), ""),
         }
         self.botones_modo = {modo: pygame.Rect(770 + i * 225, 72, 215, 34)
                              for i, modo in enumerate(MODOS)}
-        self.botones_velocidad = {factor: pygame.Rect(850 + i * 42, 592, 38, 24)
+        self.botones_velocidad = {factor: pygame.Rect(850 + i * 48, 592, 44, 24)
                                   for i, factor in enumerate(self.VELOCIDADES)}
 
     @property
@@ -146,12 +161,15 @@ class PantallaJuego:
     # ---------- eventos ----------
 
     def _habilitado(self, nombre):
-        if nombre == "ruta" and not (self.modo == "laberinto" and self.opciones["enemigo"]):
+        if BOTONES_DE_MODO.get(nombre, self.modo) != self.modo:
+            return False
+        if nombre == "ruta" and not self.opciones["enemigo"]:
             return False
         fases = {
-            "generar": range(5), "cargar": range(5),
-            "entrenar": (self.INICIAL, self.FINALIZADO),
+            "generar": self.TODAS, "cargar": self.TODAS, "ver_q": self.TODAS,
+            "entrenar": (self.INICIAL, self.FINALIZADO, self.APRENDIENDO),
             "ejecutar": (self.LISTO,), "reiniciar": (self.FINALIZADO,),
+            "ver": (self.INICIAL, self.LISTO, self.FINALIZADO, self.APRENDIENDO),
         }
         # las opciones cambian el entorno: no mientras se entrena o se ejecuta
         detenido = (self.INICIAL, self.LISTO, self.FINALIZADO)
@@ -168,6 +186,7 @@ class PantallaJuego:
             "generar": self._generar, "cargar": self._cargar,
             "entrenar": self._iniciar_entrenamiento, "ejecutar": self._ejecutar,
             "reiniciar": self._reiniciar, "ruta": self._accion_ruta,
+            "ver": self._accion_ver,
         }
         clic = evento.pos
         for nombre, (rectangulo, _) in self.botones.items():
@@ -258,6 +277,7 @@ class PantallaJuego:
             "pen_bateria": (1, 999), "pen_enemigo": (1, 999),
             "mov_enemigo": (1, 40), "alfa": (1, 100), "gamma": (0, 100),
             "epsilon": (0, 100), "epsilon_min": (0, 100), "episodios": (100, 50000),
+            "azar": (0, 20),
         }
         minimo, maximo = limites[nombre]
         return minimo, max(minimo, maximo)
@@ -284,7 +304,9 @@ class PantallaJuego:
         return recompensas
 
     def _reglas(self):
-        # reglas del laberinto comunes a un tablero generado, cargado o rehecho
+        # reglas comunes a un tablero generado, cargado o rehecho
+        if self.modo == "limpiador":
+            return {"recompensas": self._recompensas(), "holgura": self.parametros["azar"]}
         return {"recompensas": self._recompensas(),
                 "tesoro_obligatorio": self.opciones["tesoro_obligatorio"],
                 "enemigo": self.opciones["enemigo"],
@@ -312,7 +334,7 @@ class PantallaJuego:
     def _generar(self, mensaje="Tablero generado."):
         self.recompensas_mapa = {}
         if self.modo == "limpiador":
-            fabrica = lambda: Limpiador(self.opciones["tamano"], self._recompensas())
+            fabrica = lambda: Limpiador(self.opciones["tamano"], **self._reglas())
         else:
             p = self.parametros
             fabrica = lambda: Laberinto(
@@ -324,11 +346,8 @@ class PantallaJuego:
         self._construir(fabrica, mensaje)
 
     def _aplicar_reglas(self, mensaje):
-        # mismo tablero con las reglas actuales (la sala del limpiador siempre es igual)
-        if self.modo == "limpiador":
-            self._generar(mensaje)
-        else:
-            self._construir(lambda: self.entorno.rehacer(**self._reglas()), mensaje)
+        # mismo tablero con las reglas actuales (y el mismo orden o patrulla si se puede)
+        self._construir(lambda: self.entorno.rehacer(**self._reglas()), mensaje)
 
     def _cargar(self):
         try:
@@ -351,7 +370,13 @@ class PantallaJuego:
             self.mensaje = f"No se pudo usar {Path(ruta).name}: {self.mensaje}"
 
     def _aceptar_nuevo_entorno(self, mensaje):
-        # cualquier cambio del entorno invalida el entrenamiento anterior
+        # cualquier cambio del entorno invalida el entrenamiento anterior; su curva
+        # queda en gris para comparar con el siguiente
+        entrenamiento, self.entrenamiento = self.entrenamiento, None
+        if entrenamiento is not None and entrenamiento.retornos:
+            self.curva_anterior = (list(entrenamiento.retornos),
+                                   list(entrenamiento.epsilons),
+                                   self._resumen_hiperparametros(entrenamiento))
         self.version_entrenamiento += 1
         self.agente, self.fase, self.progreso = None, self.INICIAL, 0
         self.mensaje = mensaje
@@ -368,6 +393,8 @@ class PantallaJuego:
         valores, etiqueta = OPCIONES[nombre]
         valor = valores[(valores.index(self.opciones[nombre]) + 1) % len(valores)]
         self.opciones[nombre] = valor
+        if nombre == "ver_q":
+            return
         if nombre == "tamano":
             self._acotar("episodios", EPISODIOS_TAMANO[valor])
             self._refrescar_entradas()
@@ -436,7 +463,17 @@ class PantallaJuego:
                 epsilon_minimo=min(p["epsilon_min"], p["epsilon"]) / 100)
         return hiperparametros
 
+    @staticmethod
+    def _resumen_hiperparametros(entrenamiento):
+        agente = entrenamiento.agente
+        return (f"α {agente.alfa:.2f} · γ {agente.gamma:.2f} · ε {entrenamiento.epsilon_inicial:.2f}"
+                f"→{entrenamiento.epsilon_minimo:.2f} · {entrenamiento.episodios} ep.")
+
     def _iniciar_entrenamiento(self):
+        if self.fase == self.APRENDIENDO:
+            # completa en segundo plano, con la misma tabla, lo que se estaba mostrando
+            self.fase, self.mensaje = self.ENTRENANDO, "Completando el entrenamiento…"
+            return self._lanzar(self.entrenamiento.completar)
         if self.trazando is not None:
             self._terminar_ruta()
             if self.trazando is not None:
@@ -444,25 +481,46 @@ class PantallaJuego:
         self._aceptar_nuevo_entorno("Entrenando…")
         self.fase = self.ENTRENANDO
         # se entrena sobre una copia para no mover el agente visible
-        threading.Thread(target=self._trabajo_entrenamiento,
-                         args=(self._config["entrenar"], self._hiperparametros(),
-                               self.entorno.clonar(), self.version_entrenamiento),
-                         daemon=True).start()
+        copia, hiperparametros = self.entorno.clonar(), self._hiperparametros()
+        if self.modo == "limpiador":
+            self.entrenamiento = EntrenamientoQ(copia, **hiperparametros)
+            self._lanzar(self.entrenamiento.completar)
+        else:
+            self._lanzar(lambda informar: entrenar_bellman(
+                copia, informar_progreso=informar, **hiperparametros))
 
-    def _trabajo_entrenamiento(self, entrenar, hiperparametros, copia, version):
+    def _lanzar(self, trabajo):
+        threading.Thread(target=self._trabajo_entrenamiento,
+                         args=(trabajo, self.version_entrenamiento), daemon=True).start()
+
+    def _trabajo_entrenamiento(self, trabajo, version):
         # hilo de fondo; si el entorno cambió mientras tanto, el resultado se descarta
         def informar_progreso(valor):
             if version == self.version_entrenamiento:
                 self.progreso = valor
 
         try:
-            agente = entrenar(copia, informar_progreso=informar_progreso, **hiperparametros)
+            agente = trabajo(informar_progreso)
         except (ValueError, MemoryError) as error:
             if version == self.version_entrenamiento:
                 self.fase, self.mensaje = self.INICIAL, f"No se pudo entrenar: {error}"
             return
-        if version != self.version_entrenamiento:
+        if version == self.version_entrenamiento:
+            self._fin_entrenamiento(agente)
+
+    def _accion_ver(self):
+        # q-learning a la vista: cada acción se juega en el tablero visible
+        if self.fase == self.APRENDIENDO:
+            self.pausado = not self.pausado
+            self.ultimo_movimiento = time.monotonic()
             return
+        self._aceptar_nuevo_entorno(
+            "Aprendiendo a la vista. Pausa para leer cada actualización; "
+            "Completar termina el resto en segundo plano.")
+        self.entrenamiento = EntrenamientoQ(self.entorno, **self._hiperparametros())
+        self.fase, self.pausado = self.APRENDIENDO, False
+
+    def _fin_entrenamiento(self, agente):
         resultado, pasos, puntos = agente.evaluacion
         textos = {"salida": f"llega a la meta en {pasos} pasos ({puntos} pts)",
                   "bateria": f"se queda sin batería tras {pasos} pasos",
@@ -470,11 +528,12 @@ class PantallaJuego:
                   None: f"no termina en {pasos} pasos"}
         if agente.metodo == "tabla_q":
             resumen = (f"Tabla Q: {agente.estados_visitados:,} estados visitados, "
-                       f"{agente.episodios_exitosos}/{hiperparametros['episodios']} "
+                       f"{agente.episodios_exitosos}/{self.entrenamiento.episodios} "
                        "episodios exitosos.")
         else:
             resumen = f"Bellman: {agente.total_estados:,} estados, {agente.barridos:,} barridos."
         self.agente, self.fase, self.progreso = agente, self.LISTO, 100
+        self._colocar_en_inicio()
         self.mensaje = f"{resumen} Política (ε = 0): {textos[resultado]}."
 
     def _ejecutar(self):
@@ -491,34 +550,62 @@ class PantallaJuego:
         self.ultimo_movimiento = time.monotonic()
 
     def actualizar(self):
-        # avanza un paso de la ejecución visual cuando toca según la velocidad
-        if (self.fase != self.EJECUTANDO or time.monotonic() - self.ultimo_movimiento
-                < self.INTERVALO_BASE / self.velocidad):
+        # juega los pasos que tocan según la velocidad: de la ejecución o del aprendizaje
+        activo = self.fase == self.EJECUTANDO or (self.fase == self.APRENDIENDO
+                                                  and not self.pausado)
+        if not activo:
             return
-        self.ultimo_movimiento = time.monotonic()
-        entorno = self.entorno
+        ahora = time.monotonic()
+        pasos = min(int((ahora - self.ultimo_movimiento) * self.velocidad
+                        / self.INTERVALO_BASE), self.MAXIMO_PASOS_CUADRO)
+        if pasos <= 0:
+            return
+        self.ultimo_movimiento = ahora
+        paso = self._paso_aprendizaje if self.fase == self.APRENDIENDO else self._paso_ejecucion
+        for _ in range(pasos):
+            paso()
+            if self.fase not in (self.EJECUTANDO, self.APRENDIENDO):
+                break
+
+    def _paso_ejecucion(self):
         # visualización: ε = 0 y sin actualizar la tabla
+        entorno = self.entorno
         accion = self.agente.elegir_accion(self.estado, explorar=False)
         self.estado, recompensa, terminado = entorno.mover(accion)
         self.rastro.append(entorno.posicion)
-        cx, cy = self._centro(entorno.posicion)
-        # número flotante con la recompensa del paso
-        self.avisos.append([f"{recompensa:+d}", cx, cy - self.lado // 2, 255,
-                            SECUNDARIO if recompensa < 0 else TEXTO])
+        self._aviso(recompensa, entorno.posicion)
         if terminado or entorno.pasos >= entorno.limite_pasos:
             self.fase = self.FINALIZADO
             self.mensaje = (f"{RESULTADOS[entorno.resultado]} · {entorno.pasos} pasos · "
                             f"{entorno.puntuacion} puntos")
 
+    def _paso_aprendizaje(self):
+        # una acción ε-greedy con su actualización de q; el rastro es el del episodio
+        paso = self.entrenamiento.paso()
+        self._aviso(paso.recompensa, paso.casilla)
+        if paso.fin_episodio:
+            self.rastro = [self.entorno.posicion]
+        else:
+            self.rastro.append(paso.casilla)
+        if self.entrenamiento.terminado:
+            self._fin_entrenamiento(self.entrenamiento.finalizar())
+
+    def _aviso(self, recompensa, casilla):
+        # número flotante con la recompensa del paso (a velocidades legibles)
+        if self.velocidad <= 10:
+            cx, cy = self._centro(casilla)
+            self.avisos.append([f"{recompensa:+d}", cx, cy - self.lado // 2, 255,
+                                SECUNDARIO if recompensa < 0 else TEXTO])
+
     # ---------- dibujo ----------
 
     def _actualizar_geometria(self):
-        # tamaño de casilla para que el tablero quepa en 700 px, centrado
-        disponible = 700
+        # tablero centrado en 700 × 700 px; el limpiador deja abajo lugar para la gráfica
+        ancho, alto = 700, (460 if self.modo == "limpiador" else 700)
         entorno = self.entorno
-        self.lado = max(20, min(64, disponible // max(entorno.filas, entorno.columnas)))
-        self.origen_x = 30 + (disponible - entorno.columnas * self.lado) // 2
-        self.origen_y = 60 + (disponible - entorno.filas * self.lado) // 2
+        self.lado = max(20, min(64, ancho // entorno.columnas, alto // entorno.filas))
+        self.origen_x = 30 + (ancho - entorno.columnas * self.lado) // 2
+        self.origen_y = 50 + (alto - entorno.filas * self.lado) // 2
 
     def _esquina(self, casilla):
         return (self.origen_x + casilla[1] * self.lado, self.origen_y + casilla[0] * self.lado)
@@ -534,13 +621,131 @@ class PantallaJuego:
                          (x + margen, y + margen, self.lado - 2 * margen, self.lado - 2 * margen),
                          grosor)
 
+    @property
+    def agente_q(self):
+        # agente de la tabla q en curso o ya entrenada (None si aún no hay tabla)
+        return self.entrenamiento.agente if self.entrenamiento else None
+
     def dibujar(self):
         self.ventana.fill(FONDO)
         self._dibujar_tablero()
+        if self.modo == "limpiador":
+            if self.opciones["ver_q"] and self.agente_q:
+                self._dibujar_valores_q()
+            self._dibujar_curvas()
         self._dibujar_patrulla()
         self._dibujar_agentes()
         self._dibujar_panel()
         self._dibujar_avisos()
+
+    def _valores_en(self, casilla):
+        # fila de la tabla q en esa casilla para el objetivo actual, con la batería que
+        # tendría el robot al llegar (o la más cercana que ya tenga valores)
+        entorno, agente = self.entorno, self.agente_q
+        avance, celda, _ = entorno.estado_en(casilla)
+        distancia = entorno.distancias(entorno.posicion)[casilla]
+        llegada = (entorno.capacidad_bateria if casilla in entorno.recargas
+                   else max(0, entorno.bateria - distancia))
+        filas = [agente.valores((avance, celda, b)) for b in range(entorno.capacidad_bateria + 1)]
+        con_valor = [b for b, fila in enumerate(filas) if fila.any()]
+        if not con_valor:
+            return filas[llegada]
+        return filas[min(con_valor, key=lambda b: abs(b - llegada))]
+
+    def _dibujar_valores_q(self):
+        # en cada casilla, la acción de mayor q y su valor para el objetivo actual;
+        # un punto hueco indica que esas filas de la tabla siguen en cero
+        entorno, lado = self.entorno, self.lado
+        largo = max(5, lado // 4)
+        escribir(self.ventana, self.fuentes, "mini",
+                 "Flechas: acción de mayor Q en cada casilla para el objetivo actual · "
+                 "○ = fila aún en cero", DESACTIVADO, posicion=(30, 514))
+        for casilla in entorno.casillas:
+            valores = self._valores_en(casilla)
+            cx, cy = self._centro(casilla)
+            if not valores.any():
+                pygame.draw.circle(self.ventana, DESACTIVADO, (cx, cy), max(2, lado // 12), 1)
+                continue
+            df, dc = ACCIONES[int(valores.argmax())]
+            punta = cx + dc * largo, cy + df * largo
+            pygame.draw.line(self.ventana, SECUNDARIO, (cx - dc * largo, cy - df * largo),
+                             punta, 2)
+            ala = max(3, largo // 2)
+            pygame.draw.polygon(self.ventana, SECUNDARIO, (
+                (punta[0] + dc * ala, punta[1] + df * ala),
+                (punta[0] - df * ala, punta[1] - dc * ala),
+                (punta[0] + df * ala, punta[1] + dc * ala)))
+            if lado >= 40:
+                x, y = self._esquina(casilla)
+                escribir(self.ventana, self.fuentes, "mini", f"{valores.max():.1f}",
+                         DESACTIVADO, posicion=(x + 3, y + 2))
+
+    def _dibujar_curvas(self):
+        # recompensa por episodio (media móvil) y ε del entrenamiento actual; la curva
+        # del anterior, en gris, sirve para comparar α, γ y ε
+        ventana, fuentes = self.ventana, self.fuentes
+        marco = pygame.Rect(80, 558, 630, 190)
+        escribir(ventana, fuentes, "pequena",
+                 "Aprendizaje: recompensa por episodio (media móvil) y ε", SECUNDARIO,
+                 posicion=(30, 534))
+        pygame.draw.rect(ventana, (35, 35, 35), marco, 1)
+        actual = self.entrenamiento
+        series = []
+        if self.curva_anterior:
+            series.append((*self.curva_anterior, DESACTIVADO))
+        if actual and actual.retornos:
+            series.append((list(actual.retornos), list(actual.epsilons),
+                           self._resumen_hiperparametros(actual), RASTRO))
+        if not series:
+            escribir(ventana, fuentes, "pequena", "Entrena para ver cómo aprende la tabla Q.",
+                     DESACTIVADO, centro=marco.center)
+            return
+        episodios = max([len(r) for r, _, _, _ in series]
+                        + [actual.episodios if actual else 0])
+        suavizadas = [(self._media_movil(r), e, texto, color) for r, e, texto, color in series]
+        minimo = min(min(m) for m, _, _, _ in suavizadas)
+        maximo = max(max(m) for m, _, _, _ in suavizadas)
+        alto = max(maximo - minimo, 1e-9)
+
+        def punto(indice, valor, escala=None):
+            x = marco.left + marco.width * indice / max(1, episodios - 1)
+            fraccion = (valor - minimo) / alto if escala is None else valor
+            return x, marco.bottom - marco.height * fraccion
+
+        for media, epsilons, texto, color in suavizadas:
+            paso = max(1, len(media) // marco.width)
+            puntos = [punto(i, media[i]) for i in range(0, len(media), paso)]
+            if len(puntos) > 1:
+                pygame.draw.lines(ventana, color, False, puntos, 2)
+        # ε del entrenamiento más reciente (escala 0 a 1, eje derecho)
+        epsilons = suavizadas[-1][1]
+        paso = max(1, len(epsilons) // marco.width)
+        puntos = [punto(i, epsilons[i], escala=1) for i in range(0, len(epsilons), paso)]
+        if len(puntos) > 1:
+            pygame.draw.lines(ventana, RECARGA, False, puntos, 1)
+        for valor, y in ((maximo, marco.top), (minimo, marco.bottom - 12)):
+            escribir(ventana, fuentes, "mini", f"{valor:.0f}", SECUNDARIO, posicion=(30, y))
+        escribir(ventana, fuentes, "mini", "ε 1", RECARGA, posicion=(marco.right + 4, marco.top))
+        escribir(ventana, fuentes, "mini", "0", RECARGA,
+                 posicion=(marco.right + 4, marco.bottom - 12))
+        escribir(ventana, fuentes, "mini", f"episodio 1 … {episodios}", SECUNDARIO,
+                 posicion=(marco.left, marco.bottom + 4))
+        for indice, (_, _, texto, color) in enumerate(reversed(suavizadas)):
+            nombre = "actual" if color == RASTRO else "anterior"
+            escribir(ventana, fuentes, "mini", f"— {nombre}: {texto}", color,
+                     posicion=(marco.left + 200, marco.bottom + 4 + indice * 13))
+
+    @staticmethod
+    def _media_movil(valores):
+        # promedio de los últimos episodios para que la tendencia se lea entre el ruido
+        ventana = max(1, len(valores) // 40)
+        acumulado, medias = 0.0, []
+        for indice, valor in enumerate(valores):
+            acumulado += valor
+            if indice >= ventana:
+                acumulado -= valores[indice - ventana]
+            medias.append(acumulado / min(indice + 1, ventana))
+        return medias
 
     def _dibujar_tablero(self):
         entorno, lado, ventana = self.entorno, self.lado, self.ventana
@@ -638,15 +843,18 @@ class PantallaJuego:
         entorno, p, r = self.entorno, self.parametros, self.entorno.recompensas
         metodo = f"Método: {self._config['metodo']} · γ {p['gamma'] / 100:.2f}"
         if self.modo == "limpiador":
+            if self.fase == self.APRENDIENDO and self.entrenamiento.ultimo:
+                return self._detalles_aprendizaje()
             metodo += (f" · {p['episodios']} ep. · α {p['alfa'] / 100:.2f}"
                        f" · ε {p['epsilon'] / 100:.2f}→{p['epsilon_min'] / 100:.2f}")
             return [metodo,
-                    f"Limpias: {entorno.avance}/{len(entorno.objetivos)} "
-                    f"(+{r['objetivo']} c/u, ±1 al acercarse) · meta +{r['salida']}",
+                    f"Orden al azar (azar {entorno.holgura}): {entorno.avance}/"
+                    f"{len(entorno.objetivos)} objetivos · +{r['objetivo']} c/u, ±1 guía",
                     f"Batería: {entorno.bateria}/{entorno.capacidad_bateria} · "
                     "recarga en inicio y fin",
                     f"Premios: paso {r['paso']}, choque {r['obstaculo']}, "
-                    f"batería {r['bateria']}"]
+                    f"batería {r['bateria']}, meta +{r['salida']}",
+                    *self._detalles_tabla_q()]
         regla = "obligatorio" if entorno.tesoro_obligatorio else "opcional"
         ruta = entorno.ruta_enemigo
         enemigo = (describir_ruta(ruta) if ruta
@@ -657,6 +865,63 @@ class PantallaJuego:
                 f"Enemigo: {enemigo}",
                 f"Premios: paso {r['paso']}, choque {r['obstaculo']}, lodo {r['lodo']}"
                 + (f", enemigo {r['enemigo']}" if ruta else "")]
+
+    def _detalles_tabla_q(self):
+        # tamaño y uso de la tabla; al ejecutar, los q del estado actual (ε = 0, sin aprender)
+        agente = self.agente_q
+        if agente is None:
+            return ["Tabla Q: se crea nueva, toda en cero, al entrenar este entorno"]
+        lineas = [f"Tabla Q: {agente.estados_visitados:,} de {agente.total_estados:,} "
+                  f"estados con valor · {len(self.entrenamiento.retornos)}/"
+                  f"{self.entrenamiento.episodios} ep."]
+        if self.fase in (self.EJECUTANDO, self.FINALIZADO) and not self.entorno.terminado:
+            lineas.append("ε = 0, Q fija · Q(s,·): " + self._valores_q_texto(
+                agente.valores(self.entorno.estado), decimales=1))
+        return lineas
+
+    @staticmethod
+    def _valores_q_texto(valores, decimales=2):
+        return "  ".join(f"{flecha} {valor:.{decimales}f}"
+                         for flecha, valor in zip(FLECHAS, valores))
+
+    def _detalles_aprendizaje(self):
+        # cada pieza del paso de q-learning recién jugado, con sus números
+        entrenamiento, u = self.entrenamiento, self.entrenamiento.ultimo
+        agente, flecha = entrenamiento.agente, FLECHAS[u.accion]
+        fila, columna = divmod(u.estado[1], self.entorno.columnas)
+        def numero(valor):
+            # los negativos van entre paréntesis dentro de la fórmula
+            return f"{valor:.2f}" if valor >= 0 else f"({valor:.2f})"
+
+        objetivo = (f"[{u.recompensa} − {numero(u.antes)}]" if u.terminal else
+                    f"[{u.recompensa} + {agente.gamma:.2f}·{numero(u.futuro)} − "
+                    f"{numero(u.antes)}]")
+        return [
+            f"Episodio {u.episodio + 1}/{entrenamiento.episodios} · paso {u.paso} · "
+            f"ε = {u.epsilon:.3f}" + (" · EN PAUSA" if self.pausado else ""),
+            f"s = (avance {u.estado[0]}, casilla {fila + 1},{columna + 1}, batería "
+            f"{u.estado[2]}) → {flecha} "
+            + ("al azar (probabilidad ε)" if u.aleatoria else "de mayor Q (greedy)"),
+            "Q(s,·) antes: " + self._valores_q_texto(u.valores_q),
+            f"r = {u.recompensa:+d} · " + ("s′ terminal: se omite el valor futuro"
+                                          if u.terminal else
+                                          f"max Q(s′,·) = {u.futuro:.2f}"),
+            f"Q(s,{flecha}) ← {u.antes:.2f} + {agente.alfa:.2f}·{objetivo} = {u.despues:.2f}",
+            f"Solo cambia esa entrada · {agente.estados_visitados:,}/"
+            f"{agente.total_estados:,} estados con valor",
+        ]
+
+    def _etiqueta(self, nombre, etiqueta):
+        # botones cuyo texto depende de la fase
+        if nombre == "ruta":
+            return "Terminar ruta" if self.trazando is not None else "Elegir ruta del enemigo"
+        if nombre == "ver":
+            if self.fase == self.APRENDIENDO:
+                return "Continuar" if self.pausado else "Pausar"
+            return "Ver aprendizaje paso a paso"
+        if nombre == "entrenar" and self.fase == self.APRENDIENDO:
+            return "Completar"
+        return etiqueta
 
     def _dibujar_panel(self):
         ventana, fuentes = self.ventana, self.fuentes
@@ -690,14 +955,13 @@ class PantallaJuego:
         for factor, rectangulo in self.botones_velocidad.items():
             self._boton(rectangulo, f"×{factor:g}", seleccionado=factor == self.velocidad)
         for nombre, (rectangulo, etiqueta) in self.botones.items():
-            if nombre == "ruta":
-                if self.modo != "laberinto":
-                    continue
-                etiqueta = ("Terminar ruta" if self.trazando is not None
-                            else "Elegir ruta del enemigo")
-            self._boton(rectangulo, etiqueta, self._habilitado(nombre))
+            if BOTONES_DE_MODO.get(nombre, self.modo) == self.modo:
+                self._boton(rectangulo, self._etiqueta(nombre, etiqueta),
+                            self._habilitado(nombre))
 
-        escribir(ventana, fuentes, "pequena", "Parámetros activos", SECUNDARIO,
+        titulo = ("Paso de Q-learning" if self.fase == self.APRENDIENDO
+                  else "Parámetros activos")
+        escribir(ventana, fuentes, "pequena", titulo, SECUNDARIO,
                  posicion=(770, 626))
         for indice, linea in enumerate(self._detalles()):
             escribir(ventana, fuentes, "pequena", linea, TEXTO, posicion=(770, 644 + indice * 16))

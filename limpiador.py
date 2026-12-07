@@ -1,16 +1,22 @@
 # robot limpiador: sala abierta (sin paredes, obstáculos ni lodo) con batería;
 # el inicio y el fin son estaciones de recarga
+import random
+
 from laberinto import Tablero
 
 TAMANOS = (5, 7, 9)
+# la siguiente casilla se sortea entre las que están a lo sumo a tantos pasos más
+# que la pendiente más cercana (0: solo se sortean los empates)
+HOLGURA = 2
 
 
 class Limpiador(Tablero):
     RECOMPENSAS = {"paso": -1, "obstaculo": -10, "bateria": -200, "salida": 100,
-                   # premio por alcanzar el siguiente objetivo del orden de limpieza
+                   # premio por alcanzar la casilla objetivo actual
                    "objetivo": 10}
 
-    def __init__(self, tamano=TAMANOS[0], recompensas=None):
+    def __init__(self, tamano=TAMANOS[0], recompensas=None, holgura=HOLGURA,
+                 objetivos=None):
         if tamano not in TAMANOS:
             raise ValueError(f"El robot limpiador usa tableros de {TAMANOS} casillas por lado.")
         super().__init__(tamano, tamano, (0, 0), (tamano - 1, tamano - 1), recompensas)
@@ -18,14 +24,28 @@ class Limpiador(Tablero):
         self.recargas = {self.inicio, self.salida}
         # con filas + columnas se va y vuelve de cualquier casilla a la recarga más cercana
         self.capacidad_bateria = self.filas + self.columnas
-        self.objetivos = self._ordenar_objetivos()
+        self.holgura = max(0, int(holgura))
+        # el orden se sortea al crear el tablero y queda fijo para entrenar y ejecutar
+        self.objetivos = list(objetivos or self._ordenar_objetivos())
         self.reiniciar()
 
+    @property
+    def reglas(self):
+        return {"recompensas": self.recompensas, "holgura": self.holgura}
+
+    def rehacer(self, **cambios):
+        # misma sala con otras reglas; el orden se conserva si no cambia el azar
+        reglas = {**self.reglas, **cambios}
+        misma = reglas["holgura"] == self.holgura
+        return Limpiador(self.tamano, objetivos=self.objetivos if misma else None, **reglas)
+
     def clonar(self):
-        return Limpiador(self.tamano, self.recompensas)
+        # copia con el mismo orden para entrenar sin mover el tablero visible
+        return self.rehacer()
 
     def _ordenar_objetivos(self):
-        # lista fija de casillas a limpiar con paradas de recarga intercaladas
+        # orden de limpieza sorteado, con paradas de recarga intercaladas para que
+        # nunca falte batería
         capacidad = self.capacidad_bateria
         # reserva de batería para los pasos de más que da la exploración
         margen = capacidad // 8
@@ -44,8 +64,11 @@ class Limpiador(Tablero):
                 pendientes.discard(actual)
                 carga = capacidad
                 continue
-            # la más cercana; en empate, la más alejada de las recargas
-            casilla = min(posibles or pendientes, key=lambda c: (ida[c], -regreso[c], c))
+            # al azar entre las cercanas: hasta «holgura» pasos más que la más cercana
+            candidatas = posibles or pendientes
+            cercania = min(ida[c] for c in candidatas)
+            casilla = random.choice([c for c in candidatas
+                                     if ida[c] <= cercania + self.holgura])
             carga = capacidad if casilla in self.recargas else carga - ida[casilla]
             actual = casilla
             pendientes.discard(casilla)
@@ -71,13 +94,19 @@ class Limpiador(Tablero):
 
     @property
     def dimensiones(self):
-        # (objetivos cumplidos, posición, batería); el avance va primero porque solo crece
+        # (objetivos cumplidos, posición, batería): la batería debe estar en el estado
+        # para que agotarla se atribuya a la situación que lo causó
         return (len(self.objetivos) + 1, self.filas * self.columnas,
                 self.capacidad_bateria + 1)
 
     @property
     def estado(self):
-        return self.avance, self.celda(self.posicion), max(0, self.bateria)
+        return self.estado_en(self.posicion)
+
+    def estado_en(self, casilla):
+        # estado que tendría el robot en esa casilla con el mismo avance y batería
+        # (sirve para dibujar la tabla q sobre el tablero)
+        return self.avance, self.celda(casilla), max(0, self.bateria)
 
     def _recompensa_movimiento(self, anterior, casilla):
         # costo del paso más el premio del objetivo o la guía de distancia hacia él

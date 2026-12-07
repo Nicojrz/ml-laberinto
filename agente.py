@@ -1,4 +1,5 @@
 # agentes tabulares: iteración de valores (bellman) y q-learning (tabla q)
+from collections import namedtuple
 import random
 
 import numpy as np
@@ -34,6 +35,11 @@ def _evaluar(entorno, agente):
 
 # ---------- tabla q ----------
 
+# lo que ocurrió en un paso de aprendizaje (para mostrarlo en pantalla)
+Paso = namedtuple("Paso", "episodio paso epsilon estado accion aleatoria valores_q "
+                          "recompensa terminal futuro antes despues casilla fin_episodio")
+
+
 class AgenteQ(_Agente):
     metodo = "tabla_q"
 
@@ -47,52 +53,101 @@ class AgenteQ(_Agente):
     def estados_visitados(self):
         return int(np.count_nonzero(self.tabla_q.any(axis=1)))
 
-    def elegir_accion(self, estado, explorar=True):
-        # ε-greedy: al azar con probabilidad ε; si no, la de mayor q (empates al azar)
-        if explorar and random.random() < self.epsilon:
-            return random.randrange(len(ACCIONES))
-        valores = self.tabla_q[self._indice(estado)]
+    def valores(self, estado):
+        return self.tabla_q[self._indice(estado)]
+
+    def mejor_accion(self, estado):
+        # la de mayor q; los empates (p. ej. todo en cero) se rompen al azar
+        valores = self.valores(estado)
         return random.choice(np.flatnonzero(valores == valores.max()).tolist())
 
+    def elegir_accion(self, estado, explorar=True):
+        # ε-greedy: al azar con probabilidad ε; si no, la de mayor q
+        if explorar and random.random() < self.epsilon:
+            return random.randrange(len(ACCIONES))
+        return self.mejor_accion(estado)
+
     def aprender(self, estado, accion, recompensa, siguiente, terminado):
-        # q(s,a) ← q(s,a) + α [r + γ maxₐ' q(s',a') − q(s,a)], sin futuro si s' es terminal
-        futuro = 0.0 if terminado else self.tabla_q[self._indice(siguiente)].max()
-        fila = self.tabla_q[self._indice(estado)]
-        fila[accion] += self.alfa * (recompensa + self.gamma * futuro - fila[accion])
+        # q(s,a) ← q(s,a) + α [r + γ maxₐ' q(s',a') − q(s,a)], sin futuro si s' es terminal;
+        # devuelve (valor futuro, q antes, q después)
+        futuro = 0.0 if terminado else float(self.valores(siguiente).max())
+        fila = self.valores(estado)
+        antes = float(fila[accion])
+        fila[accion] += self.alfa * (recompensa + self.gamma * futuro - antes)
+        return futuro, antes, float(fila[accion])
 
 
-def entrenar_tabla_q(entorno, episodios=5000, alfa=.5, gamma=.99, epsilon=1.0,
-                     epsilon_minimo=0.0, informar_progreso=None):
-    # tabla nueva en cero para este entorno; se conserva entre episodios
-    agente = AgenteQ(entorno.dimensiones, alfa, gamma, epsilon)
-    # ε baja en línea recta hasta ε mínimo a mitad del entrenamiento
-    tramo = max(1, episodios // 2)
-    sin_avance = 2 * entorno.filas * entorno.columnas
-    exitos = 0
-    for episodio in range(episodios):
-        agente.epsilon = max(epsilon_minimo,
-                             epsilon - (epsilon - epsilon_minimo) * episodio / tramo)
-        # cada episodio reinicia el entorno
-        estado = entorno.reiniciar()
-        ultimo_avance = 0
-        while not entorno.terminado and entorno.pasos < entorno.limite_pasos:
-            accion = agente.elegir_accion(estado)
-            siguiente, recompensa, terminado = entorno.mover(accion)
-            # solo se actualiza la entrada (estado, acción) recién usada
-            agente.aprender(estado, accion, recompensa, siguiente, terminado)
-            if siguiente[0] != estado[0]:
-                ultimo_avance = entorno.pasos
-            estado = siguiente
-            # se corta el episodio si da vueltas sin avanzar (p. ej. junto a una recarga)
-            if entorno.pasos - ultimo_avance > sin_avance:
-                break
-        exitos += entorno.resultado == "salida"
-        if informar_progreso and episodio % max(1, episodios // 100) == 0:
-            informar_progreso(episodio * 95 // episodios)
-    # para visualizar: ε = 0 y sin actualizar q
-    agente.epsilon = 0.0
-    agente.episodios_exitosos = exitos
-    return _evaluar(entorno, agente)
+class EntrenamientoQ:
+    # q-learning por episodios que avanza de a una acción: lo usan el entrenamiento
+    # rápido (en segundo plano) y el que se muestra paso a paso
+
+    def __init__(self, entorno, episodios=5000, alfa=.5, gamma=.99, epsilon=1.0,
+                 epsilon_minimo=0.0):
+        self.entorno, self.episodios = entorno, episodios
+        self.epsilon_inicial, self.epsilon_minimo = epsilon, epsilon_minimo
+        # tabla nueva en cero para este entorno; se conserva entre episodios
+        self.agente = AgenteQ(entorno.dimensiones, alfa, gamma, epsilon)
+        # recompensa total, ε y si llegó a la salida en cada episodio (para la gráfica)
+        self.retornos, self.epsilons, self.exitos = [], [], []
+        self.episodio, self.ultimo = 0, None
+        # se corta el episodio si da vueltas sin avanzar (p. ej. junto a una recarga)
+        self.sin_avance = 2 * entorno.filas * entorno.columnas
+        self._empezar_episodio()
+
+    @property
+    def terminado(self):
+        return self.episodio >= self.episodios
+
+    def _empezar_episodio(self):
+        # ε baja en línea recta hasta ε mínimo a mitad del entrenamiento
+        tramo = max(1, self.episodios // 2)
+        caida = (self.epsilon_inicial - self.epsilon_minimo) * self.episodio / tramo
+        self.agente.epsilon = max(self.epsilon_minimo, self.epsilon_inicial - caida)
+        # cada episodio reinicia el entorno y conserva la tabla
+        self.estado = self.entorno.reiniciar()
+        self.limite = self.entorno.limite_pasos
+        self.ultimo_avance, self.avance = 0, self.entorno.avance
+
+    def paso(self):
+        # una acción ε-greedy, su recompensa y la actualización de esa sola entrada
+        entorno, agente, estado = self.entorno, self.agente, self.estado
+        aleatoria = random.random() < agente.epsilon
+        valores_q = agente.valores(estado).copy()
+        accion = (random.randrange(len(ACCIONES)) if aleatoria
+                  else agente.mejor_accion(estado))
+        siguiente, recompensa, terminal = entorno.mover(accion)
+        futuro, antes, despues = agente.aprender(estado, accion, recompensa, siguiente,
+                                                 terminal)
+        if entorno.avance != self.avance:
+            self.ultimo_avance, self.avance = entorno.pasos, entorno.avance
+        fin = (terminal or entorno.pasos >= self.limite
+               or entorno.pasos - self.ultimo_avance > self.sin_avance)
+        self.ultimo = Paso(self.episodio, entorno.pasos, agente.epsilon, estado, accion,
+                           aleatoria, valores_q, recompensa, terminal, futuro, antes,
+                           despues, entorno.posicion, fin)
+        self.estado = siguiente
+        if fin:
+            self.retornos.append(entorno.puntuacion)
+            self.epsilons.append(agente.epsilon)
+            self.exitos.append(entorno.resultado == "salida")
+            self.episodio += 1
+            if not self.terminado:
+                self._empezar_episodio()
+        return self.ultimo
+
+    def completar(self, informar_progreso=None):
+        # juega los episodios que falten sin mostrarlos
+        aviso = max(1, self.episodios // 100)
+        while not self.terminado:
+            if self.paso().fin_episodio and informar_progreso and self.episodio % aviso == 0:
+                informar_progreso(self.episodio * 95 // self.episodios)
+        return self.finalizar()
+
+    def finalizar(self):
+        # para visualizar: ε = 0 y sin actualizar q
+        self.agente.epsilon = 0.0
+        self.agente.episodios_exitosos = sum(self.exitos)
+        return _evaluar(self.entorno, self.agente)
 
 
 # ---------- ecuación de bellman ----------

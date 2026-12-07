@@ -4,10 +4,11 @@ from pantalla import PantallaJuego
 
 
 def crear_fuentes():
-    # primera fuente disponible de la lista, en los dos tamaños que usa la pantalla
+    # primera fuente disponible de la lista, en los tamaños que usa la pantalla
     familia = pygame.font.match_font("arial,helvetica,dejavusans")
     return {"cuerpo": pygame.font.Font(familia, 18),
-            "pequena": pygame.font.Font(familia, 14)}
+            "pequena": pygame.font.Font(familia, 14),
+            "mini": pygame.font.Font(familia, 11)}
 
 
 def main():
